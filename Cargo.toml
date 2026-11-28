@@ -1,0 +1,82 @@
+[package]
+name = "ytmusic-tui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A lightweight, beautiful YouTube Music terminal client"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Miki000000/ytmusic-tui"
+readme = "README.md"
+keywords = ["youtube-music", "tui", "music", "ratatui", "mpv"]
+categories = ["command-line-utilities", "multimedia::audio"]
+
+[dependencies]
+color-eyre = "0.6"
+crossterm = { version = "0.29", features = ["event-stream"] }
+dirs = "6"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+libpulse-binding = "2.30"
+libpulse-simple-binding = "2.29"
+ratatui = "0.30"
+ratatui-image = { version = "11", default-features = false, features = ["crossterm"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+rustfft = "6.4"
+rustypipe = { version = "0.11", default-features = false, features = ["rustls-tls-webpki-roots", "userdata"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "io-util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[workspace]
+members = [".", "xtask"]
+
+[lints]
+workspace = true
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unused_qualifications = "warn"
+unused_lifetimes = "warn"
+unused_import_braces = "warn"
+let_underscore_drop = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+string_slice = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+mod_module_files = "deny"
+clone_on_ref_ptr = "deny"
+rc_buffer = "deny"
+str_to_string = "deny"
+get_unwrap = "deny"
+lossy_float_literal = "deny"
+mem_forget = "deny"
+rest_pat_in_fully_bound_structs = "deny"
+same_name_method = "deny"
+unneeded_field_pattern = "deny"
+verbose_file_reads = "deny"
+if_then_some_else_none = "warn"
+semicolon_outside_block = "warn"
+# pedantic noise for a binary crate
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+module_name_repetitions = "allow"

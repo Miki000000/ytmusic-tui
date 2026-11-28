@@ -1,0 +1,538 @@
+//! Search, browse, queue and lyrics panes.
+
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Margin, Position, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{
+    Block, BorderType, Cell, HighlightSpacing, ListState, Paragraph, Row, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Table, TableState, Wrap,
+};
+
+use super::theme::{
+    self, BASE, EQ, GREEN, MAUVE, OVERLAY, PEACH, SUBTEXT, SURFACE, TEXT, bold, dim, fg,
+};
+use super::{Icon, empty_state, pane};
+use crate::model::{Album, Artist, Playlist, SearchKind, SearchResults, Track};
+use crate::state::{AuthStatus, LibrarySection, State, View};
+
+pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
+    match state.view {
+        View::Search => search(frame, area, state),
+        View::Browse => browse(frame, area, state),
+        View::Queue => queue(frame, area, state),
+        View::Lyrics => lyrics(frame, area, state),
+        View::Library => library(frame, area, state),
+    }
+}
+
+fn search(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
+    let [input, tabs_area, results] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    search_box(frame, input, state);
+    let kind = state.search.kind;
+    let active = SearchKind::ALL.iter().position(|k| *k == kind).unwrap_or(0);
+    tabs(
+        frame,
+        tabs_area,
+        SearchKind::ALL.into_iter().map(SearchKind::label),
+        active,
+    );
+    results_pane(frame, results, state);
+}
+
+fn search_box(frame: &mut Frame<'_>, area: Rect, state: &State) {
+    let s = &state.search;
+    let border = if s.editing { MAUVE } else { OVERLAY };
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(fg(border))
+        .title(Line::styled(" Search ", bold(MAUVE)));
+    if s.loading {
+        block = block.title_top(
+            Line::styled(
+                format!(" {} searching ", theme::spinner(state.tick)),
+                fg(PEACH),
+            )
+            .right_aligned(),
+        );
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let avail = inner.width.saturating_sub(3);
+    let before: String = s.input.chars().take(s.cursor).collect();
+    let col = u16::try_from(Span::raw(before).width()).unwrap_or(u16::MAX);
+    let scroll = col.saturating_sub(avail.saturating_sub(1));
+    let body = if s.input.is_empty() && !s.editing {
+        Span::styled("Search songs, albums, artists…  (press /)", dim())
+    } else {
+        Span::styled(s.input.as_str(), fg(TEXT))
+    };
+    let text_area = Rect::new(inner.x + 3, inner.y, avail, inner.height);
+    frame.render_widget(Paragraph::new(Line::from(" ❯ ").style(bold(border))), inner);
+    frame.render_widget(Paragraph::new(body).scroll((0, scroll)), text_area);
+    if s.editing {
+        frame.set_cursor_position(Position::new(text_area.x + col - scroll, text_area.y));
+    }
+}
+
+fn tabs(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    labels: impl Iterator<Item = &'static str>,
+    active: usize,
+) {
+    let mut spans = vec![Span::raw(" ")];
+    for (i, label) in labels.enumerate() {
+        let text = format!(" {label} ");
+        spans.push(if i == active {
+            Span::styled(text, bold(BASE).bg(theme::color(MAUVE)))
+        } else {
+            Span::styled(text, fg(SUBTEXT))
+        });
+        spans.push(Span::raw(" "));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    let hint = Line::styled("⇥ switch ", dim()).right_aligned();
+    frame.render_widget(Paragraph::new(hint), area);
+}
+
+fn results_pane(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
+    let tick = state.tick;
+    let playing = state.queue.current_track().map(|t| t.id.clone());
+    let search = &mut state.search;
+    let count = search.results.as_ref().map_or(0, SearchResults::len);
+    let sub = if count > 0 {
+        format!("{count} {}", search.kind.label().to_lowercase())
+    } else {
+        String::new()
+    };
+    let block = pane(search.kind.label(), &sub, !search.editing);
+    let inner = block.inner(area).inner(Margin::new(1, 0));
+    frame.render_widget(block, area);
+    let list = &mut search.list;
+    match &search.results {
+        None if search.loading => {
+            empty_state(frame, inner, tick, ("Searching…", ""), Icon::Spinner);
+        }
+        None => empty_state(
+            frame,
+            inner,
+            tick,
+            (
+                "Find your next favourite track",
+                "Press / and type a song, album, artist or playlist",
+            ),
+            Icon::Notes,
+        ),
+        Some(r) if r.is_empty() => {
+            let hint = format!("Nothing found for “{}”", search.query);
+            empty_state(frame, inner, tick, ("No results", &hint), Icon::Notes);
+        }
+        Some(r) => results_table(frame, inner, list, r, (playing.as_deref(), tick)),
+    }
+}
+
+fn results_table(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    list: &mut ListState,
+    results: &SearchResults,
+    (playing, tick): (Option<&str>, u64),
+) {
+    match results {
+        SearchResults::Songs(v) => {
+            let current = |_: usize, t: &Track| playing == Some(t.id.as_str());
+            let marks = Marks {
+                tick,
+                current: &current,
+            };
+            track_table(frame, area, list, v, &marks);
+        }
+        SearchResults::Albums(v) => albums(frame, area, list, v),
+        SearchResults::Artists(v) => artists(frame, area, list, v),
+        SearchResults::Playlists(v) => playlists(frame, area, list, v),
+    }
+}
+
+fn library(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
+    let tick = state.tick;
+    let auth = state.auth;
+    let playing = state.queue.current_track().map(|t| t.id.clone());
+    let lib = &mut state.library;
+    let active = LibrarySection::ALL
+        .iter()
+        .position(|s| *s == lib.section)
+        .unwrap_or(0);
+    let count = lib
+        .items
+        .as_ref()
+        .filter(|_| auth == AuthStatus::LoggedIn)
+        .map_or(0, SearchResults::len);
+    let sub = if count > 0 {
+        format!("{count} items")
+    } else {
+        String::new()
+    };
+    let block = pane(lib.section.label(), &sub, true);
+    let content = block.inner(area);
+    frame.render_widget(block, area);
+    let [tabs_area, inner] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(content);
+    let inner = inner.inner(Margin::new(1, 0));
+    tabs(
+        frame,
+        tabs_area,
+        LibrarySection::ALL.into_iter().map(LibrarySection::label),
+        active,
+    );
+    if let (AuthStatus::LoggedIn, Some(r)) = (auth, &lib.items)
+        && !r.is_empty()
+    {
+        results_table(frame, inner, &mut lib.list, r, (playing.as_deref(), tick));
+    } else {
+        let (text, icon) = library_message(auth, lib.items.is_some(), lib.loading);
+        empty_state(frame, inner, tick, text, icon);
+    }
+}
+
+const fn library_message(
+    auth: AuthStatus,
+    loaded: bool,
+    loading: bool,
+) -> ((&'static str, &'static str), Icon) {
+    match auth {
+        AuthStatus::LoggedOut => (
+            (
+                "Sign in to see your library",
+                "Press L to import your browser's YouTube Music session",
+            ),
+            Icon::Lock,
+        ),
+        AuthStatus::Expired => (
+            ("Your session expired", "Press L to sign in again"),
+            Icon::Lock,
+        ),
+        AuthStatus::Checking => (("Checking your account…", ""), Icon::Spinner),
+        AuthStatus::LoggedIn if loading => (("Loading your library…", ""), Icon::Spinner),
+        AuthStatus::LoggedIn if loaded => (
+            (
+                "Nothing here yet",
+                "Like or save something on YouTube Music",
+            ),
+            Icon::Notes,
+        ),
+        AuthStatus::LoggedIn => (
+            ("Nothing loaded yet", "Press Tab to switch section"),
+            Icon::Notes,
+        ),
+    }
+}
+
+fn albums(frame: &mut Frame<'_>, area: Rect, list: &mut ListState, items: &[Album]) {
+    let cols = [
+        ("", Constraint::Length(3)),
+        ("Album", Constraint::Fill(3)),
+        ("Artist", Constraint::Fill(2)),
+        ("Year", Constraint::Length(6)),
+    ];
+    let vis = Visible::new(area, list, items.len());
+    let rows = vis.slice(items).map(|(i, a)| {
+        Row::new([
+            index_cell(i),
+            Cell::from(Span::styled(a.title.clone(), fg(TEXT))),
+            Cell::from(Span::styled(a.artists.clone(), fg(SUBTEXT))),
+            Cell::from(Span::styled(
+                a.year.map(|y| y.to_string()).unwrap_or_default(),
+                dim(),
+            )),
+        ])
+    });
+    draw_table(frame, area, &vis, &cols, rows.collect());
+}
+
+fn artists(frame: &mut Frame<'_>, area: Rect, list: &mut ListState, items: &[Artist]) {
+    let cols = [
+        ("", Constraint::Length(3)),
+        ("Artist", Constraint::Fill(1)),
+        ("Subscribers", Constraint::Length(16)),
+    ];
+    let vis = Visible::new(area, list, items.len());
+    let rows = vis.slice(items).map(|(i, a)| {
+        let subs = a
+            .subscribers
+            .map(|n| format!("{} subscribers", theme::fmt_count(n)))
+            .unwrap_or_default();
+        Row::new([
+            index_cell(i),
+            Cell::from(Span::styled(a.name.clone(), fg(TEXT))),
+            Cell::from(Span::styled(subs, dim())),
+        ])
+    });
+    draw_table(frame, area, &vis, &cols, rows.collect());
+}
+
+fn playlists(frame: &mut Frame<'_>, area: Rect, list: &mut ListState, items: &[Playlist]) {
+    let cols = [
+        ("", Constraint::Length(3)),
+        ("Playlist", Constraint::Fill(3)),
+        ("By", Constraint::Fill(2)),
+        ("Tracks", Constraint::Length(8)),
+    ];
+    let vis = Visible::new(area, list, items.len());
+    let rows = vis.slice(items).map(|(i, p)| {
+        Row::new([
+            index_cell(i),
+            Cell::from(Span::styled(p.title.clone(), fg(TEXT))),
+            Cell::from(Span::styled(
+                p.owner.clone().unwrap_or_default(),
+                fg(SUBTEXT),
+            )),
+            Cell::from(Span::styled(
+                p.track_count.map(|n| n.to_string()).unwrap_or_default(),
+                dim(),
+            )),
+        ])
+    });
+    draw_table(frame, area, &vis, &cols, rows.collect());
+}
+
+fn index_cell(i: usize) -> Cell<'static> {
+    Cell::from(Span::styled(format!("{:>2}", i + 1), dim()))
+}
+
+/// The slice of rows that fits the area, with the selection kept in view.
+struct Visible {
+    start: usize,
+    rows: usize,
+    len: usize,
+    selected: Option<usize>,
+}
+
+impl Visible {
+    fn new(area: Rect, list: &mut ListState, len: usize) -> Self {
+        let rows = usize::from(area.height.saturating_sub(1));
+        let sel = list.selected().map(|s| s.min(len.saturating_sub(1)));
+        let mut start = list.offset().min(len.saturating_sub(rows));
+        if let Some(s) = sel {
+            if s < start {
+                start = s;
+            } else if rows > 0 && s >= start + rows {
+                start = s + 1 - rows;
+            }
+        }
+        *list.offset_mut() = start;
+        Self {
+            start,
+            rows,
+            len,
+            selected: sel.map(|s| s - start),
+        }
+    }
+
+    fn slice<'a, T>(&self, items: &'a [T]) -> impl Iterator<Item = (usize, &'a T)> {
+        items.iter().enumerate().skip(self.start).take(self.rows)
+    }
+}
+
+fn draw_table(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    vis: &Visible,
+    cols: &[(&'static str, Constraint)],
+    body: Vec<Row<'static>>,
+) {
+    let header = Row::new(cols.iter().map(|(h, _)| Cell::from(*h))).style(dim());
+    let scrolling = vis.len > vis.rows && vis.rows > 0;
+    let table_area = if scrolling {
+        Rect::new(area.x, area.y, area.width - 1, area.height)
+    } else {
+        area
+    };
+    let widget = Table::new(body, cols.iter().map(|(_, w)| *w))
+        .header(header)
+        .column_spacing(2)
+        .row_highlight_style(Style::new().bg(theme::color(SURFACE)).bold())
+        .highlight_symbol(Line::styled("▌", fg(MAUVE)))
+        .highlight_spacing(HighlightSpacing::Always);
+    let mut table_state = TableState::default().with_selected(vis.selected);
+    frame.render_stateful_widget(widget, table_area, &mut table_state);
+    if scrolling {
+        let mut bar = ScrollbarState::new(vis.len - vis.rows).position(vis.start);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .thumb_symbol("┃")
+            .track_symbol(Some("│"))
+            .thumb_style(fg(MAUVE))
+            .track_style(fg(SURFACE));
+        let track = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+        frame.render_stateful_widget(scrollbar, track, &mut bar);
+    }
+}
+
+struct Marks<'a> {
+    tick: u64,
+    current: &'a dyn Fn(usize, &Track) -> bool,
+}
+
+fn track_table(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    list: &mut ListState,
+    tracks: &[Track],
+    marks: &Marks<'_>,
+) {
+    let artist = area.width >= 44;
+    let album = area.width >= 76;
+    let mut cols = vec![("", Constraint::Length(3)), ("Title", Constraint::Fill(4))];
+    if artist {
+        cols.push(("Artist", Constraint::Fill(3)));
+    }
+    if album {
+        cols.push(("Album", Constraint::Fill(3)));
+    }
+    cols.push(("Time", Constraint::Length(6)));
+    let vis = Visible::new(area, list, tracks.len());
+    let rows = vis.slice(tracks).map(|(i, t)| {
+        let now = (marks.current)(i, t);
+        let marker = if now {
+            Cell::from(Span::styled(theme::cycle(&EQ, marks.tick, 3), fg(GREEN)))
+        } else {
+            index_cell(i)
+        };
+        let title = if now { bold(GREEN) } else { fg(TEXT) };
+        let mut cells = vec![marker, Cell::from(Span::styled(t.title.clone(), title))];
+        if artist {
+            cells.push(Cell::from(Span::styled(t.artists.clone(), fg(SUBTEXT))));
+        }
+        if album {
+            let name = t.album.clone().unwrap_or_default();
+            cells.push(Cell::from(Span::styled(name, dim())));
+        }
+        let time = t.duration.map(theme::fmt_time).unwrap_or_default();
+        cells.push(Cell::from(Line::styled(time, dim()).right_aligned()));
+        Row::new(cells)
+    });
+    draw_table(frame, area, &vis, &cols, rows.collect());
+}
+
+fn browse(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
+    let tick = state.tick;
+    let playing = state.queue.current_track().map(|t| t.id.clone());
+    let b = &mut state.browse;
+    let sub = if b.tracks.is_empty() {
+        String::new()
+    } else {
+        format!("{} tracks", b.tracks.len())
+    };
+    let block = pane(&b.title, &sub, true);
+    let inner = block.inner(area).inner(Margin::new(1, 0));
+    frame.render_widget(block, area);
+    let [head, body] = Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(inner);
+    frame.render_widget(
+        Paragraph::new(Line::styled(b.subtitle.as_str(), fg(SUBTEXT))),
+        head,
+    );
+    if b.loading {
+        empty_state(frame, body, tick, ("Loading…", ""), Icon::Spinner);
+    } else if b.tracks.is_empty() {
+        empty_state(
+            frame,
+            body,
+            tick,
+            ("Nothing here", "This list has no playable tracks"),
+            Icon::Notes,
+        );
+    } else {
+        let current = |_: usize, t: &Track| playing.as_deref() == Some(t.id.as_str());
+        track_table(
+            frame,
+            body,
+            &mut b.list,
+            &b.tracks,
+            &Marks {
+                tick,
+                current: &current,
+            },
+        );
+    }
+}
+
+fn queue(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
+    let tick = state.tick;
+    let q = &mut state.queue;
+    let total: std::time::Duration = q.tracks.iter().filter_map(|t| t.duration).sum();
+    let sub = if q.tracks.is_empty() {
+        String::new()
+    } else {
+        format!("{} tracks · {}", q.tracks.len(), theme::fmt_time(total))
+    };
+    let block = pane("Queue", &sub, true);
+    let inner = block.inner(area).inner(Margin::new(1, 0));
+    frame.render_widget(block, area);
+    if q.tracks.is_empty() {
+        empty_state(
+            frame,
+            inner,
+            tick,
+            (
+                "Your queue is empty",
+                "Press a on a song to add it, or Enter to play right away",
+            ),
+            Icon::Notes,
+        );
+        return;
+    }
+    let current = q.current;
+    let is_current = |i: usize, _: &Track| current == Some(i);
+    let marks = Marks {
+        tick,
+        current: &is_current,
+    };
+    track_table(frame, inner, &mut q.list, &q.tracks, &marks);
+}
+
+fn lyrics(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
+    let tick = state.tick;
+    let title = state.queue.current_track().map_or("", |t| t.title.as_str());
+    let block = pane("Lyrics", title, true);
+    let inner = block.inner(area).inner(Margin::new(2, 1));
+    frame.render_widget(block, area);
+    let l = &mut state.lyrics;
+    if l.loading {
+        empty_state(frame, inner, tick, ("Fetching lyrics…", ""), Icon::Spinner);
+        return;
+    }
+    let Some(text) = l.text.as_deref() else {
+        let hint = if state.queue.current.is_some() {
+            "No lyrics for this track"
+        } else {
+            "Play a song to see its lyrics"
+        };
+        empty_state(frame, inner, tick, (hint, ""), Icon::Notes);
+        return;
+    };
+    let total = u16::try_from(text.lines().count()).unwrap_or(u16::MAX);
+    l.scroll = l.scroll.min(total.saturating_sub(inner.height));
+    let lines: Vec<Line<'_>> = text
+        .lines()
+        .skip(usize::from(l.scroll))
+        .take(usize::from(inner.height))
+        .map(|line| {
+            if line.starts_with('[') {
+                Line::styled(line, fg(PEACH).italic())
+            } else {
+                Line::styled(line, fg(TEXT))
+            }
+        })
+        .collect();
+    let para = Paragraph::new(Text::from(lines))
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true });
+    frame.render_widget(para, inner);
+}

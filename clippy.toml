@@ -1,0 +1,14 @@
+cognitive-complexity-threshold = 20
+too-many-lines-threshold = 80
+too-many-arguments-threshold = 5
+type-complexity-threshold = 200
+avoid-breaking-exported-api = false
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "blocks the thread; use tokio::time::sleep, or #[expect] on a dedicated std::thread" },
+    { path = "std::process::exit", reason = "skips terminal restore and destructors; return from main instead" },
+    { path = "tokio::task::block_in_place", reason = "stalls the runtime worker; use spawn_blocking" },
+    { path = "std::env::set_var", reason = "unsound with threads; pass configuration explicitly" },
+    { path = "std::env::remove_var", reason = "unsound with threads; pass configuration explicitly" },
+]

@@ -1,0 +1,11 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ra_ap_syntax = "0.0.364"
+
+[lints]
+workspace = true
