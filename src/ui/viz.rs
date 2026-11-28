@@ -31,6 +31,9 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &State) {
     if area.is_empty() {
         return;
     }
+    frame
+        .buffer_mut()
+        .set_style(area, Style::new().bg(theme::color(BASE)));
     let wave_h = if area.height >= 7 { WAVE_ROWS } else { 0 };
     let up_h = (area.height - wave_h).div_ceil(2);
     let down_h = area.height - wave_h - up_h;
@@ -90,7 +93,7 @@ fn paint(cell: &mut ratatui::buffer::Cell, fill: u16, reflected: bool, color: Rg
             .set_style(Style::new().fg(theme::color(BASE)).bg(theme::color(color)));
     } else {
         cell.set_symbol(BLOCKS.get(idx).copied().unwrap_or(" "))
-            .set_style(theme::fg(color));
+            .set_style(theme::fg(color).bg(theme::color(BASE)));
     }
 }
 

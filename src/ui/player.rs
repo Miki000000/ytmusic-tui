@@ -19,7 +19,7 @@ pub fn card(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     let block = pane("Now Playing", "", false);
     let inner = block.inner(area).inner(Margin::new(1, 0));
     frame.render_widget(block, area);
-    let [art, text] = Layout::vertical([Constraint::Min(0), Constraint::Length(5)]).areas(inner);
+    let [art, text] = Layout::vertical([Constraint::Min(0), Constraint::Length(6)]).areas(inner);
     let side = art.height.min(art.width / 2);
     if side >= 3 {
         let rect = Rect::new(
@@ -58,6 +58,7 @@ fn placeholder(frame: &mut Frame<'_>, area: Rect, tick: u64) {
 }
 
 fn details(frame: &mut Frame<'_>, area: Rect, state: &State) {
+    let w = usize::from(area.width);
     let lines = state.queue.current_track().map_or_else(
         || {
             vec![
@@ -66,13 +67,15 @@ fn details(frame: &mut Frame<'_>, area: Rect, state: &State) {
             ]
         },
         |t| {
-            vec![
-                Line::styled(t.title.as_str(), bold(TEXT)),
-                Line::styled(t.artists.as_str(), fg(MAUVE)),
-                Line::styled(t.album.as_deref().unwrap_or_default(), dim()),
-                Line::default(),
-                status_line(state),
-            ]
+            let mut lines: Vec<Line<'_>> = theme::wrap2(&t.title, w)
+                .into_iter()
+                .map(|l| Line::styled(l, bold(TEXT)))
+                .collect();
+            lines.push(Line::styled(theme::ellipsize(&t.artists, w), fg(MAUVE)));
+            let album = t.album.as_deref().unwrap_or_default();
+            lines.push(Line::styled(theme::ellipsize(album, w), dim()));
+            lines.push(status_line(state));
+            lines
         },
     );
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), area);

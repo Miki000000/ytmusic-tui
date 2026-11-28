@@ -111,6 +111,32 @@ pub fn ellipsize(s: &str, max: usize) -> String {
     out
 }
 
+/// Wraps at a word boundary onto at most two lines, ellipsizing the second.
+pub fn wrap2(s: &str, max: usize) -> Vec<String> {
+    if Span::raw(s).width() <= max {
+        return vec![s.to_owned()];
+    }
+    let mut used = 0;
+    let mut cut = 0;
+    let mut last_space = None;
+    for (i, c) in s.char_indices() {
+        used += Span::raw(c.to_string()).width();
+        if used > max {
+            break;
+        }
+        if c == ' ' {
+            last_space = Some(i);
+        }
+        cut = i + c.len_utf8();
+    }
+    let at = last_space.filter(|_| cut > 0).unwrap_or(cut);
+    let (head, tail) = s.split_at(at);
+    vec![
+        head.trim_end().to_owned(),
+        ellipsize(tail.trim_start(), max),
+    ]
+}
+
 /// `v` in 0..=1 scaled onto `0..=max`, rounded.
 #[expect(
     clippy::cast_possible_truncation,
