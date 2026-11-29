@@ -29,6 +29,8 @@ Every rule fails the run. Size a new rule on a branch with `cargo xtask measure 
 | `playback-cookies` | in `src/player.rs`, `src/app/prefetch.rs`: identifiers or strings containing "cookie" (except `no-cookie`), and any path into `crate::auth`. |
 | `state-boundary` | outside `app`, `ui`, `state.rs`, `main.rs`: naming a struct of `src/state.rs` (enums are fine). |
 | `data-interior-mutability` | `Cell`, `RefCell`, `UnsafeCell`, `OnceCell`, `OnceLock`, `LazyCell`, `LazyLock`, `Mutex`, `RwLock` or `Atomic*` in a field of `DATA_ROOT` (`Data`, in `src/lint/project.rs`) or of any type of `src/state.rs`/`src/model.rs` reachable from it. Also fails if `DATA_ROOT` is not defined, so the rule cannot go silent. |
+| `ui-mut-data` | in `src/ui.rs` and `src/ui/*`: `Data` written anywhere except directly behind `&` (`&mut Data`, `Data` by value, `Option<&mut Data>`, …), since `&Data` is what keeps the UI from writing it. |
+| `view-state-fields` | in `src/state.rs`: a `ViewState` field whose type is not `ListState`, `u16` or `Option<StatefulProtocol>`, so data cannot move into the struct the UI may mutate. Also fails if `ViewState` is not defined. |
 | `unresolved-glob` | glob imports of `std::{fs, io, io::prelude, thread, net, process, sync}`, which would hide blocking calls from name resolution. |
 | `short-ident` | one-letter bindings (`let`, parameters, `for`/`match`/`if let` patterns), except `i`, `j`, `x`, `y` and parameters of a closure whose body is a single expression. |
 | `bool-literal-arg` | `true`/`false` passed where a function or method **of this crate** takes a `bool` (matched by name, arity and position). Paths into other crates and std builder setters (`read`, `create`, `kill_on_drop`, …) are never flagged. |

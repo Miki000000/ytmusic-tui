@@ -52,7 +52,7 @@ nix develop -c cargo deny check
 
 ## Contracts
 
-- `state.rs` is the view model: `Data` is written by app logic only, `ViewState` holds list selection, scroll offsets and images. `ui::draw(frame: &mut ratatui::Frame<'_>, data: &Data, view: &mut ViewState)` is called every frame (~30 fps); the compiler enforces that the UI only mutates `ViewState`.
+- `state.rs` is the view model: `Data` is written by app logic only, `ViewState` holds list selection, scroll offsets and images. `ui::draw(frame: &mut ratatui::Frame<'_>, data: &Data, view: &mut ViewState)` is called every frame (~30 fps); the compiler enforces that the UI only mutates `ViewState`, and `cargo xtask lint` keeps that true: the UI may name `Data` only as `&Data` (`ui-mut-data`), and `ViewState` fields may only be `ListState`, `u16` or `Option<StatefulProtocol>` (`view-state-fields`).
 - Visualizer: `Visualizer::spawn() -> Visualizer` never fails (captures `@DEFAULT_MONITOR@` via libpulse-simple, falls back to a synthetic spectrum). `fill(&mut self, out: &mut [f32], playing: bool)` writes smoothed 0..=1 log-spaced bands, low→high, into `out` (any length); when `!playing` they decay to 0. `is_live(&self) -> bool`. App keeps `data.spectrum` at 64 bands and sets `data.spectrum_live`; UI resamples to its width.
 - Album art: `Picker::from_query_stdio()` after terminal init (fallback `Picker::halfblocks()`); cover URL size suffix `=wNNN-hNNN...` is rewritten to `=w544-h544`; decoded with `image`, stored as `picker.new_resize_protocol(img)` in `view.cover`; UI renders with `StatefulImage`.
 

@@ -174,6 +174,8 @@ mod tests {
             "src/auth.rs",
             "src/player.rs",
             "src/app/prefetch.rs",
+            "src/ui.rs",
+            "src/ui/lists.rs",
             "src/state.rs",
             "src/model.rs",
         ]);
@@ -181,12 +183,13 @@ mod tests {
         let renamed = present(&[
             "src/credentials.rs",
             "src/player.rs",
+            "src/ui.rs",
             "src/state.rs",
             "src/model.rs",
         ]);
         assert_eq!(
             unmatched_scopes(&renamed),
-            ["src/auth.rs", "src/app/prefetch.rs"]
+            ["src/auth.rs", "src/app/prefetch.rs", "src/ui/"]
         );
     }
 }

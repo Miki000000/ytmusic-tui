@@ -11,13 +11,14 @@ mod naming;
 mod paths;
 mod policy;
 mod project;
+mod ui_contract;
 
 pub use policy::SCOPED_PATHS;
 pub use project::{Project, SourceFileRef};
 
 /// Every rule fails the run: a rule is added only once `src/` is clean (size it first with
 /// `cargo xtask measure`), so a finding is always a regression.
-pub const RULES: [&str; 18] = [
+pub const RULES: [&str; 20] = [
     "comment-without-why",
     "redundant-doc",
     "redundant-comment",
@@ -32,6 +33,8 @@ pub const RULES: [&str; 18] = [
     "playback-cookies",
     "state-boundary",
     "data-interior-mutability",
+    "ui-mut-data",
+    "view-state-fields",
     "unresolved-glob",
     "short-ident",
     "bool-literal-arg",
