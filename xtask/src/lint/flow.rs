@@ -8,9 +8,14 @@ use ra_ap_syntax::{SyntaxKind, SyntaxNode};
 /// Only earlier `let`s count, so each hop moves backwards and the walk always ends.
 pub fn let_init(path: &ast::PathExpr) -> Option<ast::Expr> {
     let name = path.path()?.as_single_name_ref()?.text().to_owned();
-    let at = path.syntax().text_range().start();
-    path.syntax()
-        .ancestors()
+    init_before(&name, path.syntax())
+}
+
+/// Same for a name that is not written as a path in this tree (inside a macro's arguments), by
+/// the position of `at`.
+pub fn init_before(name: &str, at: &SyntaxNode) -> Option<ast::Expr> {
+    let at_start = at.text_range().start();
+    at.ancestors()
         .take_while(|node| node.kind() != SyntaxKind::FN)
         .filter_map(ast::StmtList::cast)
         .find_map(|list| {
@@ -19,7 +24,7 @@ pub fn let_init(path: &ast::PathExpr) -> Option<ast::Expr> {
                     ast::Stmt::LetStmt(binding) => Some(binding),
                     ast::Stmt::ExprStmt(_) | ast::Stmt::Item(_) => None,
                 })
-                .filter(|binding| binding.syntax().text_range().end() <= at)
+                .filter(|binding| binding.syntax().text_range().end() <= at_start)
                 .filter(|binding| {
                     matches!(binding.pat(), Some(ast::Pat::IdentPat(pat))
                         if pat.name().is_some_and(|bound| bound.text() == name))

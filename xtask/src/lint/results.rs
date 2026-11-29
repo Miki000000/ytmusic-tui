@@ -239,7 +239,7 @@ fn crate_path(path: &ast::Path, uses: &Uses, facts: &CrateFacts) -> Option<bool>
 }
 
 #[derive(PartialEq, Eq)]
-enum Trivial {
+pub enum Trivial {
     Empty,
     Unit,
     Continue,
@@ -264,7 +264,7 @@ const IF_LET_BODIES: [Trivial; 3] = [Trivial::Empty, Trivial::Continue, Trivial:
 
 /// What a body does when it only discards: nothing, `continue`, `break`, a bare `return`, `()`
 /// or `Default::default()`. A log macro makes a body a different shape, so it is never trivial.
-fn trivial(expr: &ast::Expr) -> Option<Trivial> {
+pub fn trivial(expr: &ast::Expr) -> Option<Trivial> {
     if matches!(expr, ast::Expr::ContinueExpr(_)) {
         return Some(Trivial::Continue);
     }

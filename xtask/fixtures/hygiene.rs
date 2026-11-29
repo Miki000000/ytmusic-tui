@@ -25,6 +25,47 @@ fn panics() { run(); }
 #[tokio::test]
 async fn awaits_and_asserts() { assert!(run().await.is_ok(), "ok"); }
 
+#[test]
+fn result_without_failure_point() -> Result<(), Failure> { run(); Ok(()) } //~ test-without-assertion
+
+#[test]
+fn result_returns_an_error() -> Result<(), Failure> { run(); if bad() { return Err(Failure); } Ok(()) }
+
+#[test]
+fn unwraps() { run().unwrap(); }
+
+#[test]
+fn expects() { run().expect("runs"); }
+
+#[test]
+fn unwraps_err() { run().unwrap_err(); }
+
+#[test]
+fn expects_err() { run().expect_err("fails"); }
+
+#[test]
+fn panics_by_hand() { let Some(found) = run() else { panic!("no value") }; }
+
+#[test]
+fn unreachable_by_hand() { match run() { Ok(_) => {} Err(_) => unreachable!("never") } }
+
+#[test]
+fn only_a_name() { let asserted = run(); } //~ test-without-assertion
+
+#[test]
+fn defaults_instead_of_failing() { run().unwrap_or_default(); } //~ test-without-assertion
+
+#[test]
+fn question_mark_in_a_closure() { let f = || run()?; f(); } //~ test-without-assertion
+
+#[test]
+fn asserts_in_a_detached_thread() { std::thread::spawn(|| assert!(run(), "runs")); } //~ test-without-assertion
+
+#[cfg(not(any(test, unix)))]
+fn production_only() {
+    // a mock of the player //~ deferral-phrase
+}
+
 fn not_a_test() { run(); }
 
 #[cfg(test)]

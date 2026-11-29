@@ -91,6 +91,8 @@ iter_over_hash_type = "deny"
 unwrap_in_result = "deny"
 panic_in_result_fn = "deny"
 missing_assert_message = "deny"
+assertions_on_result_states = "deny"
+redundant_test_prefix = "deny"
 tests_outside_test_module = "deny"
 shadow_unrelated = "deny"
 # pedantic noise for a binary crate

@@ -8,6 +8,7 @@ use super::Cx;
 use super::attrs;
 use super::comments::words;
 use super::project::{CrateFacts, FileFacts};
+use super::test_rules;
 
 /// Phrases that announce unfinished work; matched as whole words, in comments and strings.
 const DEFERRAL_PHRASES: [&[&str]; 4] = [
@@ -151,11 +152,8 @@ fn comment_rules(cx: &mut Cx<'_>, tok: &SyntaxToken, offset: usize) {
 
 fn test_assertions(cx: &mut Cx<'_>, root: &SyntaxNode) {
     for function in root.descendants().filter_map(ast::Fn::cast) {
-        let marked = |wanted: &dyn Fn(&[String]) -> bool| {
-            attrs::attrs_of(function.syntax()).any(|attr| wanted(&attrs::path_of(&attr)))
-        };
-        let is_test = marked(&|path| path.last().is_some_and(|last| last == "test"));
-        let expects_panic = marked(&|path| path == ["should_panic"]);
+        let expects_panic = attrs::attrs_of(function.syntax())
+            .any(|attr| attrs::path_of(&attr) == ["should_panic"]);
         let returns_result = function.ret_type().is_some_and(|returned| {
             returned
                 .syntax()
@@ -166,21 +164,14 @@ fn test_assertions(cx: &mut Cx<'_>, root: &SyntaxNode) {
         let (Some(body), Some(name)) = (function.body(), function.name()) else {
             continue;
         };
-        let asserts = body
-            .syntax()
-            .descendants_with_tokens()
-            .filter_map(SyntaxElement::into_token)
-            .any(|tok| {
-                tok.kind() == SyntaxKind::QUESTION
-                    || tok.kind() == SyntaxKind::IDENT
-                        && (tok.text().starts_with("assert")
-                            || tok.text().starts_with("debug_assert"))
-            });
-        if is_test && !expects_panic && !returns_result && !asserts {
+        if test_rules::is_test_fn(&function)
+            && !expects_panic
+            && !test_rules::can_fail(&body, returns_result)
+        {
             cx.at(
                 start(name.syntax()),
                 "test-without-assertion",
-                "this test cannot fail, so it proves nothing; assert something (`assert_eq!`), return a `Result` and use `?`, or delete it".into(),
+                "this test cannot fail, so it proves nothing; assert something (`assert_eq!`), call `.expect(\"..\")` or `panic!` (both allowed in tests), use `?` in a `Result` test that does not end in a bare `Ok(..)`, or delete it".into(),
             );
         }
     }

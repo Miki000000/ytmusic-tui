@@ -10,9 +10,10 @@ use std::process::ExitCode;
 
 use lint::{Diag, Project, SourceFileRef};
 
-const ROOTS: [&str; 6] = [
+const ROOTS: [&str; 7] = [
     "src",
     "xtask/src",
+    "xtask/tests",
     "tests",
     "benches",
     "examples",
@@ -173,7 +174,17 @@ fn main() -> std::io::Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
-    use super::unmatched_scopes;
+    use super::{sources, unmatched_scopes};
+
+    #[test]
+    fn the_tools_own_integration_tests_are_linted() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let files = sources(&root).expect("workspace sources are readable");
+        assert!(
+            files.iter().any(|(rel, _)| rel == "xtask/tests/cli.rs"),
+            "xtask/tests is not in ROOTS, so its tests escape every rule"
+        );
+    }
 
     #[test]
     fn renamed_scoped_file_is_reported() {

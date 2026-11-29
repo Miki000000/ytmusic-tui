@@ -16,15 +16,18 @@ pub fn path_of(attr: &ast::Attr) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Every token of the attribute, without trivia (`cfg` predicates are not token trees to the
+/// Every token under the node, without trivia (`cfg` predicates are not token trees to the
 /// parser, so there is no argument list to ask for).
-pub fn tokens_of(attr: &ast::Attr) -> Vec<String> {
-    attr.syntax()
-        .descendants_with_tokens()
+pub fn tokens(node: &SyntaxNode) -> Vec<String> {
+    node.descendants_with_tokens()
         .filter_map(ra_ap_syntax::SyntaxElement::into_token)
         .filter(|tok| !matches!(tok.kind(), SyntaxKind::WHITESPACE | SyntaxKind::COMMENT))
         .map(|tok| tok.text().to_owned())
         .collect()
+}
+
+pub fn tokens_of(attr: &ast::Attr) -> Vec<String> {
+    tokens(attr.syntax())
 }
 
 /// `#[test]`, `#[tokio::test]` (anything ending in `::test`), or a `cfg` that mentions `test`
@@ -38,13 +41,28 @@ pub fn is_test_attr(attr: &ast::Attr) -> bool {
     let head = tokens
         .iter()
         .find(|tok| !matches!(tok.as_str(), "#" | "!" | "["));
-    if head.is_none_or(|head| head != "cfg") {
-        return false;
+    head.is_some_and(|head| head == "cfg") && mentions_test(&tokens)
+}
+
+/// Whether a `test` predicate sits outside every `not(..)`, however deep (`all(unix, test)`
+/// does, `not(any(test, unix))` does not).
+fn mentions_test(tokens: &[String]) -> bool {
+    let mut negated: Vec<bool> = Vec::new();
+    for (index, tok) in tokens.iter().enumerate() {
+        let outer = negated.last().copied().unwrap_or(false);
+        if tok == "(" {
+            let after_not = index
+                .checked_sub(1)
+                .and_then(|prev| tokens.get(prev))
+                .is_some_and(|prev| prev == "not");
+            negated.push(outer ^ after_not);
+        } else if tok == ")" {
+            negated.truncate(negated.len().saturating_sub(1));
+        } else if tok == "test" && !outer {
+            return true;
+        }
     }
-    let negated = tokens
-        .windows(3)
-        .any(|window| window == ["not", "(", "test"]);
-    tokens.iter().any(|tok| tok == "test") && !negated
+    false
 }
 
 /// Whether the node is, or sits inside, an item marked as test code.

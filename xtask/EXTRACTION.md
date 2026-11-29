@@ -14,6 +14,7 @@ Goal: a project-agnostic, Clippy-like linter that statically and deterministical
 | `src/lint/blocking.rs` | `blocking-in-async`, `blocking-fs-probe`, `blocking-transitive`, `unanalyzable-macro` |
 | `src/lint/comments.rs` | `comment-without-why`, `redundant-doc`, `redundant-comment`, `commented-out-code`, `todo-marker` |
 | `src/lint/hygiene.rs` | `test-without-assertion`, `deferral-phrase`, `narrative-comment`, `blanket-expect`, `version-suffix-ident`, `const-named-after-value`, `unused-underscore-param` |
+| `src/lint/test_rules.rs` | `test-cannot-fail`, `tautological-assert`, `assert-in-detached-task`, `masked-test-failure`, `cfg-test-in-production`, `fixed-temp-path`; the failure-point helpers `test-without-assertion` uses |
 | `src/lint/results.rs` | `drop-call-result`, `swallowed-error` |
 | `src/lint/policy.rs` | `forbidden-error-types`, `unresolved-glob` |
 | `src/lint/naming.rs` | `short-ident`, `bool-literal-arg` |
@@ -63,3 +64,12 @@ Goal: a project-agnostic, Clippy-like linter that statically and deterministical
 ## Rejected
 
 Trait with one impl (mocks), generic with one instantiation (needs types), structural duplication (evaded by one token), generic-reason word list for `lint-allow` (rephrased away), replacing `short-ident` with `min_ident_chars` (it has no context exemption).
+
+## Deferred
+
+Test rules approved but not built:
+
+- `weak-assertion`: needs a judgement of what counts as weak (`is_some()` vs the value, `len() > 0`) that name matching cannot make without false positives.
+- `test-without-subject`: a test must cite some item of the crate (a type in a turbofish or annotation counts, a lone `const` does not); needs per-crate item facts and tuning on `src/` first.
+- `float-assert-eq`: opt-in only, since exact float equality is right for values that are copied, not computed.
+- `#[cfg(test)]` on a fn or impl outside a test module: clippy's `tests_outside_test_module` covers part of it, and the rest needs a definition of "test-only helper" first.

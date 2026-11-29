@@ -26,7 +26,8 @@ nix develop -c cargo deny check
   - Bad: `/// Draw one frame`, `/// The play queue`, `// increment i`, `// parse the header`.
   - Good: `// rodio seeks past the end only when the duration is unknown, so clamp in case it is`.
 - Strict lints live in `Cargo.toml` `[lints]` (clippy all+pedantic deny, nursery warn; unwrap/expect/panic/string_slice/allow_attributes denied). Use `#[expect(lint, reason = "...")]` only when truly justified; never `#[allow]`.
-- Errors: `color_eyre::Result`; no panics.
+- `unwrap`/`expect`/`panic` are denied in production code only; tests may use them (`allow-{unwrap,expect,panic}-in-tests` in `clippy.toml`). In a test, prefer `.expect("why")` and `let … else { panic!("…") }` over `unwrap_or_default()` or an early `return`, which make the test pass when the code fails. A test must be able to fail: if the code under test is broken, the test must fail, never return early or fall back to a default.
+- Errors: `color_eyre::Result`; no panics in production code.
 - Never block the UI thread or an async task: long or blocking work goes to tokio tasks or `std::thread`.
 - `mod_module_files` is denied: `src/ui.rs` + `src/ui/widget.rs`, never `mod.rs`.
 - Playback never uses cookies (yt-dlp web clients need JS challenge solving); cookies are for rustypipe metadata only. Never persist them with `std::fs::write`; create with mode 0600.
