@@ -1,13 +1,12 @@
 #!/usr/bin/env sh
-# Runs every CI check plus a dev build (no release/nix build); a commit that fails any never lands.
+# Runs every CI check except the nix build, without fetching the advisory DB; a commit that fails any never lands.
 set -eu
 if [ -z "${IN_NIX_SHELL:-}" ]; then
   exec nix develop -c "$0" "$@"
 fi
 cargo fmt --all --check
-cargo build --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo xtask lint
 cargo machete
-cargo deny check
+cargo deny --offline check
