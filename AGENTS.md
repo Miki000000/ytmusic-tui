@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Project guidance for any AI agent working on `ytmusic-tui` (Rust 2024, ratatui 0.30, crossterm, tokio, rustypipe, ratatui-image, rustfft, libpulse-simple, mpv JSON IPC). Run all tools through the dev shell: `nix develop -c <cmd>`.
+Project guidance for any AI agent working on `ytmusic-tui` (Rust 2024, ratatui 0.30, crossterm, tokio, rustypipe, ratatui-image, rustfft, rodio native playback). Run all tools through the dev shell: `nix develop -c <cmd>`.
 
 ## Done means green
 
@@ -24,7 +24,7 @@ nix develop -c cargo deny check
 - Comments are rare and say only **why** code exists, never what it does or how. Most code needs none. The "how" lives in names: of variables, extracted functions, constants and enums. When a comment lint fires, delete the comment; if the code is unclear without it, rename or extract a function.
   - A `//` comment states its reason with `because`, `since`, `so`, `otherwise`, `unless` or `in case` (`comment-without-why`). Docs are exempt from that, but must not restate the signature (`redundant-doc`).
   - Bad: `/// Draw one frame`, `/// The play queue`, `// increment i`, `// parse the header`.
-  - Good: `// mpv reports seconds as f64, so clamp in case a stale reply seeks past the end`.
+  - Good: `// rodio seeks past the end only when the duration is unknown, so clamp in case it is`.
 - Strict lints live in `Cargo.toml` `[lints]` (clippy all+pedantic deny, nursery warn; unwrap/expect/panic/string_slice/allow_attributes denied). Use `#[expect(lint, reason = "...")]` only when truly justified; never `#[allow]`.
 - Errors: `color_eyre::Result`; no panics.
 - Never block the UI thread or an async task: long or blocking work goes to tokio tasks or `std::thread`.
@@ -40,20 +40,21 @@ nix develop -c cargo deny check
 | `src/main.rs` | entry point, terminal setup/teardown |
 | `src/app.rs` (+ `src/app/*`) | event loop, key handling, orchestration; the only writer of `Data` |
 | `src/api.rs` | YouTube Music queries via rustypipe (unauthenticated) |
+| `src/ytdlp.rs` | finds yt-dlp (PATH, then `~/.local/share/ytmusic-tui/bin`) or downloads the checksummed official build after asking, before the TUI starts |
 | `src/auth.rs` | cookie login/logout, validation, 0600 credential storage in `~/.config/ytmusic-tui`, `login`/`logout` CLI |
 | `src/browsers.rs` | detects installed browsers (Firefox family incl. Zen/LibreWolf/Floorp, Chromium family) for cookie import |
-| `src/player.rs` | mpv child process over JSON IPC |
+| `src/player.rs` (+ `src/player/stream.rs`) | native playback: yt-dlp resolves the AAC stream, a tokio task fills an in-memory buffer with ranged requests, rodio decodes and plays it on a dedicated audio thread |
 | `src/art.rs` | cover download and `ratatui-image` protocol setup |
 | `src/model.rs` | domain types (tracks, albums, artists, playlists, `LibrarySection`) |
 | `src/state.rs` | view model: `Data` (written only by app) + `ViewState` (list selection, scroll, images) |
 | `src/ui.rs` (+ `src/ui/*`) | ratatui rendering |
-| `src/visualizer.rs` | audio capture, FFT, spectrum bands |
+| `src/visualizer.rs` | FFT and spectrum bands over the PCM the player taps |
 | `xtask/` | `cargo xtask lint` semantic linter |
 
 ## Contracts
 
 - `state.rs` is the view model: `Data` is written by app logic only, `ViewState` holds list selection, scroll offsets and images. `ui::draw(frame: &mut ratatui::Frame<'_>, data: &Data, view: &mut ViewState)` is called every frame (~30 fps); the compiler enforces that the UI only mutates `ViewState`, and `cargo xtask lint` keeps that true: the UI may name `Data` only as `&Data` (`ui-mut-data`), and `ViewState` fields may only be `ListState`, `u16` or `Option<StatefulProtocol>` (`view-state-fields`).
-- Visualizer: `Visualizer::spawn() -> Visualizer` never fails (captures `@DEFAULT_MONITOR@` via libpulse-simple, falls back to a synthetic spectrum). `fill(&mut self, out: &mut [f32], playing: bool)` writes smoothed 0..=1 log-spaced bands, low→high, into `out` (any length); when `!playing` they decay to 0. `is_live(&self) -> bool`. App keeps `data.spectrum` at 64 bands and sets `data.spectrum_live`; UI resamples to its width.
+- Visualizer: `Visualizer::new() -> Visualizer` never fails (analyses the PCM the player feeds through `Visualizer::tap()`, falls back to a synthetic spectrum while nothing has been tapped yet). `fill(&mut self, out: &mut [f32], playing: bool)` writes smoothed 0..=1 log-spaced bands, low→high, into `out` (any length); when `!playing` they decay to 0. `is_live(&self) -> bool`. App keeps `data.spectrum` at 64 bands and sets `data.spectrum_live`; UI resamples to its width.
 - Album art: `Picker::from_query_stdio()` after terminal init (fallback `Picker::halfblocks()`); cover URL size suffix `=wNNN-hNNN...` is rewritten to `=w544-h544`; decoded with `image`, stored as `picker.new_resize_protocol(img)` in `view.cover`; UI renders with `StatefulImage`.
 
 ## Keybindings

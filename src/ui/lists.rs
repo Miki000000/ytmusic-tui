@@ -11,8 +11,10 @@ use super::theme::{
     self, BASE, EQ, GREEN, MAUVE, OVERLAY, PEACH, SUBTEXT, SURFACE, TEXT, bold, dim, fg,
 };
 use super::{Border, Icon, empty_state, pane};
-use crate::model::{Album, Artist, LibrarySection, Playlist, SearchKind, SearchResults, Track};
-use crate::state::{AuthStatus, Data, View, ViewState};
+use crate::model::{
+    Album, Artist, HomeSection, LibrarySection, Playlist, SearchKind, SearchResults, Track,
+};
+use crate::state::{AuthStatus, Data, More, View, ViewState};
 
 const PROMPT_WIDTH: u16 = 3;
 const ARTIST_COLUMN_MIN_WIDTH: u16 = 44;
@@ -25,6 +27,7 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, data: &Data, view: &mut ViewState
         View::Queue => queue(frame, area, data, view),
         View::Lyrics => lyrics(frame, area, data, view),
         View::Library => library(frame, area, data, view),
+        View::Home => home(frame, area, data, view),
     }
 }
 
@@ -103,65 +106,93 @@ fn tabs(
     frame.render_widget(Paragraph::new(hint), area);
 }
 
-fn recommended_pane(frame: &mut Frame<'_>, area: Rect, data: &Data, view: &mut ViewState) {
-    let tick = data.tick;
-    let playing = data.queue.current_track().map(|t| t.id.clone());
-    let sub = if data.recommended.tracks.is_empty() {
+fn home(frame: &mut Frame<'_>, area: Rect, data: &Data, view: &mut ViewState) {
+    let home = &data.home;
+    let for_you_label = if home.for_you_label.is_empty() {
+        HomeSection::ForYou.label()
+    } else {
+        home.for_you_label.as_str()
+    };
+    let (title, tracks) = match home.section {
+        HomeSection::ListenAgain => ("↺ Listen again".to_owned(), &home.listen_again),
+        HomeSection::ForYou => (format!("✦ {for_you_label}"), &home.for_you),
+    };
+    let active = HomeSection::ALL
+        .iter()
+        .position(|section| *section == home.section)
+        .unwrap_or(0);
+    let sub = if tracks.is_empty() {
         String::new()
     } else {
-        format!("{} songs", data.recommended.tracks.len())
+        format!("{} songs", tracks.len())
     };
-    let block = pane(
-        &format!("✦ {}", data.recommended.label),
-        &sub,
-        !data.search.editing,
-    );
-    let inner = block.inner(area).inner(Margin::new(1, 0));
+    let block = pane(&title, &sub, Border::Bright);
+    let content = block.inner(area);
     frame.render_widget(block, area);
-    if !data.recommended.tracks.is_empty() {
-        let current = |_: usize, t: &Track| playing.as_deref() == Some(t.id.as_str());
-        let marks = Marks {
-            tick,
-            current: &current,
-        };
-        track_table(
-            frame,
-            inner,
-            &mut view.recommended_list,
-            &data.recommended.tracks,
-            &marks,
-        );
-    } else if data.recommended.loading {
-        empty_state(
-            frame,
-            inner,
-            tick,
-            ("Finding songs for you…", ""),
-            Icon::Spinner,
-        );
-    } else {
-        let hint = "Press / and type a song, album, artist or playlist";
-        empty_state(
-            frame,
-            inner,
-            tick,
-            ("Find your next favourite track", hint),
-            Icon::Notes,
-        );
+    let [tabs_area, inner] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(content);
+    let inner = inner.inner(Margin::new(1, 0));
+    tabs(
+        frame,
+        tabs_area,
+        HomeSection::ALL.into_iter().map(HomeSection::label),
+        active,
+    );
+    if tracks.is_empty() {
+        let (text, icon) = home_message(data.auth, home.section, home.loading);
+        empty_state(frame, inner, data.tick, text, icon);
+        return;
+    }
+    let playing = data.queue.current_track().map(|track| track.id.as_str());
+    let current = |_: usize, track: &Track| playing == Some(track.id.as_str());
+    let marks = Marks {
+        tick: data.tick,
+        current: &current,
+    };
+    track_table(frame, inner, &mut view.home_list, tracks, &marks);
+}
+
+const fn home_message(
+    auth: AuthStatus,
+    section: HomeSection,
+    loading: bool,
+) -> ((&'static str, &'static str), Icon) {
+    match (section, auth) {
+        (HomeSection::ListenAgain, AuthStatus::LoggedOut) => (
+            (
+                "Sign in to see what you listen to",
+                "Press L to import your browser's YouTube Music session",
+            ),
+            Icon::Lock,
+        ),
+        (HomeSection::ListenAgain, AuthStatus::Expired) => (
+            ("Your session expired", "Press L to sign in again"),
+            Icon::Lock,
+        ),
+        (HomeSection::ListenAgain, AuthStatus::Checking) => {
+            (("Checking your account…", ""), Icon::Spinner)
+        }
+        (HomeSection::ForYou, _) | (HomeSection::ListenAgain, AuthStatus::LoggedIn) => {
+            if loading {
+                (("Finding songs for you…", ""), Icon::Spinner)
+            } else {
+                (
+                    ("Nothing here yet", "Press Tab to switch section"),
+                    Icon::Notes,
+                )
+            }
+        }
     }
 }
 
 fn results_pane(frame: &mut Frame<'_>, area: Rect, data: &Data, view: &mut ViewState) {
-    if data.search.results.is_none() && !data.search.loading {
-        recommended_pane(frame, area, data, view);
-        return;
-    }
     let tick = data.tick;
     let playing = data.queue.current_track().map(|t| t.id.clone());
     let kind = data.search.kind;
     let count = data.search.results.as_ref().map_or(0, SearchResults::len);
     let sub = if count > 0 {
-        format!("{count} {}", kind.label().to_lowercase())
+        let shown = count_label(count, data.search.more);
+        format!("{shown} {}", kind.label().to_lowercase())
     } else {
         String::new()
     };
@@ -187,7 +218,27 @@ fn results_pane(frame: &mut Frame<'_>, area: Rect, data: &Data, view: &mut ViewS
             let hint = format!("Nothing found for “{}”", data.search.query);
             empty_state(frame, inner, tick, ("No results", &hint), Icon::Notes);
         }
-        Some(found) => results_table(frame, inner, list, found, (playing.as_deref(), tick)),
+        Some(found) => {
+            let env = TableEnv {
+                playing: playing.as_deref(),
+                tick,
+                more: data.search.more,
+            };
+            results_table(frame, inner, list, found, &env);
+        }
+    }
+}
+
+struct TableEnv<'a> {
+    playing: Option<&'a str>,
+    tick: u64,
+    more: More,
+}
+
+fn count_label(count: usize, more: More) -> String {
+    match more {
+        More::Exhausted => count.to_string(),
+        More::Available | More::Loading => format!("{count}+"),
     }
 }
 
@@ -196,13 +247,25 @@ fn results_table(
     area: Rect,
     list: &mut ListState,
     results: &SearchResults,
-    (playing, tick): (Option<&str>, u64),
+    env: &TableEnv<'_>,
 ) {
+    let area = if env.more == More::Loading {
+        let [table, footer] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+        let label = format!("{} Loading more…", theme::spinner(env.tick));
+        frame.render_widget(
+            Paragraph::new(Line::styled(label, fg(PEACH))).centered(),
+            footer,
+        );
+        table
+    } else {
+        area
+    };
     match results {
         SearchResults::Songs(songs) => {
-            let current = |_: usize, track: &Track| playing == Some(track.id.as_str());
+            let current = |_: usize, track: &Track| env.playing == Some(track.id.as_str());
             let marks = Marks {
-                tick,
+                tick: env.tick,
                 current: &current,
             };
             track_table(frame, area, list, songs, &marks);
@@ -228,7 +291,7 @@ fn library(frame: &mut Frame<'_>, area: Rect, data: &Data, view: &mut ViewState)
         .filter(|_| auth == AuthStatus::LoggedIn)
         .map_or(0, SearchResults::len);
     let sub = if count > 0 {
-        format!("{count} items")
+        format!("{} items", count_label(count, data.library.more))
     } else {
         String::new()
     };
@@ -247,13 +310,12 @@ fn library(frame: &mut Frame<'_>, area: Rect, data: &Data, view: &mut ViewState)
     if let (AuthStatus::LoggedIn, Some(found)) = (auth, &data.library.items)
         && !found.is_empty()
     {
-        results_table(
-            frame,
-            inner,
-            &mut view.library_list,
-            found,
-            (playing.as_deref(), tick),
-        );
+        let env = TableEnv {
+            playing: playing.as_deref(),
+            tick,
+            more: data.library.more,
+        };
+        results_table(frame, inner, &mut view.library_list, found, &env);
     } else {
         let (text, icon) =
             library_message(auth, data.library.items.is_some(), data.library.loading);
@@ -538,7 +600,12 @@ fn queue(frame: &mut Frame<'_>, area: Rect, data: &Data, view: &mut ViewState) {
             theme::fmt_time(total)
         )
     };
-    let block = pane("Queue", &sub, Border::Bright);
+    let title = data
+        .queue
+        .mix
+        .as_ref()
+        .map_or_else(|| "Queue".to_owned(), |mix| format!("Mix · {}", mix.title));
+    let block = pane(&title, &sub, Border::Bright);
     let inner = block.inner(area).inner(Margin::new(1, 0));
     frame.render_widget(block, area);
     if data.queue.tracks.is_empty() {

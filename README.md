@@ -7,7 +7,7 @@ A lightweight, beautiful YouTube Music player for your terminal.
 - Search songs, albums, artists and playlists — no account needed
 - Browse albums, playlists and artists; queue management with shuffle, repeat and autoplay radio
 - Synced album art (Kitty/Sixel/iTerm2 with halfblocks fallback)
-- Real-time audio visualizer (PulseAudio/PipeWire monitor) with gradient bars and a braille wave
+- Real-time audio visualizer (analyses the audio being played) with gradient bars and a braille wave
 - Lyrics view
 - Optional Google login: Library with liked songs, history, playlists, albums, artists
 - True-color Catppuccin-style theme, rounded borders, smooth animation
@@ -18,14 +18,14 @@ A lightweight, beautiful YouTube Music player for your terminal.
 nix run github:Miki000000/ytmusic-tui
 ```
 
-Development shell (Rust toolchain, mpv, yt-dlp, cargo-deny; installs the git hooks):
+Development shell (Rust toolchain, yt-dlp, cargo-deny; installs the git hooks):
 
 ```sh
 nix develop
 cargo run --release
 ```
 
-Without Nix: `cargo install --path .` with `mpv`, `yt-dlp`, `pkg-config`, `libpulse` and OpenSSL headers available; `mpv` and `yt-dlp` must be on `PATH` at runtime.
+Without Nix: `cargo install --path .` with `pkg-config`, ALSA (`alsa-lib` headers) and OpenSSL headers available. At runtime `yt-dlp` is found on `PATH`; if it is missing, the first launch offers to download the official standalone build into `~/.local/share/ytmusic-tui/bin`.
 
 ## Keybindings
 
@@ -55,11 +55,27 @@ Without Nix: `cargo install --path .` with `mpv`, `yt-dlp`, `pkg-config`, `libpu
 
 Optional login imports browser cookies (OAuth device flow is intentionally unsupported: broken for YT Music since Aug 2025).
 
-- Press `L` for a popup listing auto-detected browsers (Firefox family incl. Zen/LibreWolf/Floorp, Chromium family), or use the CLI: `ytmusic-tui login --browser <name>`, `ytmusic-tui login --cookies <file>`, `ytmusic-tui logout`.
+- Press `L` for a popup listing auto-detected browsers (Firefox family incl. Zen/LibreWolf/Floorp, Chromium family), or use the CLI: `ytmusic-tui login --browser <name>`, `ytmusic-tui login --cookies <file>` (Netscape cookies.txt), `ytmusic-tui logout`.
 - Cookies are validated, then stored with mode 0600 in `~/.config/ytmusic-tui`.
 - Library view (`4`): Liked / History / Playlists / Albums / Artists, `Tab` cycles sections.
 - Playback never uses cookies: yt-dlp web clients need JS challenge solving, so cookies only feed metadata.
 - Known limits: default Google account only; under tmux album art falls back to halfblocks.
+
+## Privacy: what we read from your browser
+
+Login reads cookies natively (no yt-dlp). Everything we touch is in one file, [`src/auth/browser_cookies.rs`](src/auth/browser_cookies.rs), so you can verify these claims there.
+
+- **Exactly these cookie names**, the const `YOUTUBE_MUSIC_COOKIES` (each has a reason comment in the source):
+  - `SAPISID`: the key the request-signing header is computed from.
+  - `SID`: Google's base session id, which the signature is checked against.
+  - `APISID`: the legacy signing companion of `SAPISID`.
+  - `__Secure-3PSID`: the secure-origin session id.
+  - `__Secure-1PSIDTS`: the session timestamp token.
+- **Host `.youtube.com` only.** The filter is in the SQL itself (`firefox_sql` / `chromium_sql`: `WHERE host = '.youtube.com' AND name IN (...)`), so other cookies are never even loaded into memory.
+- **Read once, at login.** They are stored in `~/.config/ytmusic-tui/cookies.txt` (mode 0600, directory 0700), containing only those names.
+- **Sent only to YouTube Music**, through [rustypipe](https://crates.io/crates/rustypipe), to read your library. Playback never uses them.
+- **Never touched:** other sites' cookies, passwords, history, bookmarks.
+- **How:** Firefox family (Firefox, Zen, LibreWolf, Floorp, Waterfox) is read from a private copy of `cookies.sqlite` in a 0700 temp dir that is deleted afterwards. Chromium family (Chromium, Chrome, Brave, Edge, Vivaldi, Opera) decrypts the values with the browser's own storage key; for newer profiles that key sits in your keyring (KWallet or Secret Service), so expect a one-time keyring permission prompt.
 
 ## Architecture
 
@@ -68,9 +84,9 @@ Optional login imports browser cookies (OAuth device flow is intentionally unsup
 | `main`, `app` | terminal setup, event loop, key handling |
 | `api` | YouTube Music queries via [rustypipe](https://crates.io/crates/rustypipe) |
 | `auth`, `browsers` | cookie login, browser detection, credential storage |
-| `player` | mpv child process controlled over JSON IPC |
+| `player` | native playback: yt-dlp resolves the AAC stream, an in-memory buffer fills at full speed, rodio decodes it on an audio thread |
 | `art` | cover download and terminal image protocol via ratatui-image |
-| `visualizer` | audio capture (libpulse) + FFT, synthetic fallback |
+| `visualizer` | FFT over the PCM the player taps, synthetic fallback |
 | `state`, `model` | view model and domain types |
 | `ui` | ratatui rendering, reads `state` only |
 

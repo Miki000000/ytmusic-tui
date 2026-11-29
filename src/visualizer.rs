@@ -1,17 +1,13 @@
 use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use libpulse_binding::def::BufferAttr;
-use libpulse_binding::sample::{Format, Spec};
-use libpulse_binding::stream::Direction;
-use libpulse_simple_binding::Simple;
+use rodio::source::SeekError;
+use rodio::{ChannelCount, Sample, SampleRate, Source};
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
-const RATE: u32 = 44_100;
 const FFT_SIZE: usize = 2048;
 const RING_SIZE: usize = FFT_SIZE * 2;
 const F_MIN: f32 = 50.0;
@@ -23,7 +19,7 @@ const PEAK_DECAY_DB_PER_S: f32 = 4.0;
 const TILT_DB_PER_OCTAVE: f32 = 3.0;
 const ATTACK: f32 = 0.65;
 const GRAVITY: f32 = 7.0;
-const FRAGSIZE_BYTES: u32 = 2048;
+const TAP_BATCH: usize = 512;
 
 const HANN_COEFF: f32 = 0.5;
 const HANN_PEAK_DIVISOR: f32 = 4.0;
@@ -62,6 +58,7 @@ const fn idx(x: f32) -> usize {
     x as usize
 }
 
+#[derive(Debug)]
 struct Ring {
     buf: [f32; RING_SIZE],
     pos: usize,
@@ -83,48 +80,117 @@ impl Ring {
     }
 }
 
+#[derive(Debug)]
 struct Shared {
     ring: Mutex<Ring>,
     live: AtomicBool,
 }
 
-fn capture(shared: &Arc<Shared>) {
-    let spec = Spec {
-        format: Format::FLOAT32NE,
-        channels: 2,
-        rate: RATE,
-    };
-    let attr = BufferAttr {
-        maxlength: u32::MAX,
-        tlength: u32::MAX,
-        prebuf: u32::MAX,
-        minreq: u32::MAX,
-        fragsize: FRAGSIZE_BYTES,
-    };
-    let Ok(stream) = Simple::new(
-        None,
-        "ytmusic-tui",
-        Direction::Record,
-        Some("@DEFAULT_MONITOR@"),
-        "visualizer",
-        &spec,
-        None,
-        Some(&attr),
-    ) else {
-        return;
-    };
-    shared.live.store(true, Ordering::Relaxed);
-    let mut bytes = [0_u8; FRAGSIZE_BYTES as usize];
-    // The owning Visualizer holds the only other Arc, so a count of 1 means it was dropped.
-    while Arc::strong_count(shared) > 1 && stream.read(&mut bytes).is_ok() {
-        let mut ring = shared.ring.lock().unwrap_or_else(PoisonError::into_inner);
-        for &[l0, l1, l2, l3, r0, r1, r2, r3] in bytes.as_chunks::<8>().0 {
-            let left = f32::from_ne_bytes([l0, l1, l2, l3]);
-            let right = f32::from_ne_bytes([r0, r1, r2, r3]);
-            ring.push(left.midpoint(right));
+impl Shared {
+    fn ring(&self) -> MutexGuard<'_, Ring> {
+        self.ring.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn clear(&self) {
+        self.ring().buf.fill(0.0);
+    }
+}
+
+/// Handle the player uses to feed the visualizer the PCM it plays.
+#[derive(Debug, Clone)]
+pub struct Tap {
+    shared: Arc<Shared>,
+}
+
+impl Tap {
+    pub fn wrap<S: Source>(&self, source: S) -> Tapped<S> {
+        self.shared.clear();
+        Tapped {
+            channels: source.channels().get(),
+            source,
+            shared: Arc::clone(&self.shared),
+            batch: Vec::with_capacity(TAP_BATCH),
+            frame_sum: 0.0,
+            frame_fill: 0,
         }
     }
-    shared.live.store(false, Ordering::Relaxed);
+
+    pub fn stop(&self) {
+        self.shared.live.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Source adapter that mirrors the mono downmix of everything it yields into the visualizer ring.
+#[derive(Debug)]
+pub struct Tapped<S> {
+    source: S,
+    shared: Arc<Shared>,
+    channels: u16,
+    batch: Vec<f32>,
+    frame_sum: f32,
+    frame_fill: u16,
+}
+
+impl<S> Tapped<S> {
+    fn flush(&mut self) {
+        if self.batch.is_empty() {
+            return;
+        }
+        let mut ring = self.shared.ring();
+        for &sample in &self.batch {
+            ring.push(sample);
+        }
+        drop(ring);
+        self.batch.clear();
+        self.shared.live.store(true, Ordering::Relaxed);
+    }
+}
+
+impl<S: Source> Iterator for Tapped<S> {
+    type Item = Sample;
+
+    fn next(&mut self) -> Option<Sample> {
+        let Some(sample) = self.source.next() else {
+            self.flush();
+            return None;
+        };
+        self.frame_sum += sample;
+        self.frame_fill += 1;
+        if self.frame_fill >= self.channels {
+            self.batch.push(self.frame_sum / f32::from(self.channels));
+            self.frame_sum = 0.0;
+            self.frame_fill = 0;
+            if self.batch.len() >= TAP_BATCH {
+                self.flush();
+            }
+        }
+        Some(sample)
+    }
+}
+
+impl<S: Source> Source for Tapped<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.source.current_span_len()
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.source.channels()
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.source.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.source.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.source.try_seek(pos)?;
+        self.batch.clear();
+        self.shared.clear();
+        Ok(())
+    }
 }
 
 struct Band {
@@ -257,7 +323,7 @@ impl std::fmt::Debug for Visualizer {
 }
 
 impl Visualizer {
-    pub fn spawn() -> Self {
+    pub fn new() -> Self {
         let shared = Arc::new(Shared {
             ring: Mutex::new(Ring {
                 buf: [0.0; RING_SIZE],
@@ -265,11 +331,6 @@ impl Visualizer {
             }),
             live: AtomicBool::new(false),
         });
-        let worker = Arc::clone(&shared);
-        // Spawn failure is ignored because the synthetic fallback covers it.
-        let _spawned = thread::Builder::new()
-            .name("viz-capture".into())
-            .spawn(move || capture(&worker));
         let now = Instant::now();
         Self {
             shared,
@@ -279,6 +340,12 @@ impl Visualizer {
             velocity: Vec::new(),
             started: now,
             last: now,
+        }
+    }
+
+    pub fn tap(&self) -> Tap {
+        Tap {
+            shared: Arc::clone(&self.shared),
         }
     }
 
@@ -363,6 +430,30 @@ mod tests {
         assert!(
             out.get(peak).is_some_and(|&v| v > 0.99),
             "peak band {peak} too weak"
+        );
+    }
+
+    #[test]
+    fn tap_mirrors_the_mono_downmix_and_goes_live() {
+        let viz = Visualizer::new();
+        let (two, rate) = (
+            ChannelCount::MIN.saturating_add(1),
+            SampleRate::MIN.saturating_add(44_099),
+        );
+        let stereo: Vec<f32> = [1.0, 0.0].repeat(10);
+        let mut tapped = viz
+            .tap()
+            .wrap(rodio::buffer::SamplesBuffer::new(two, rate, stereo));
+        assert!(!viz.is_live());
+        assert_eq!(tapped.by_ref().count(), 20);
+        assert!(viz.is_live());
+        let mut out = [0.0; FFT_SIZE];
+        viz.shared.ring().latest(&mut out);
+        assert!(
+            out.iter()
+                .rev()
+                .take(10)
+                .all(|&s| (s - 0.5).abs() < f32::EPSILON)
         );
     }
 

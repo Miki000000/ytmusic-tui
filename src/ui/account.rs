@@ -9,10 +9,10 @@ use super::theme::{
 };
 use crate::state::{AccountPopup, AuthStatus, Data, ViewState};
 
-const NOTE: &str = "Uses your browser's YouTube Music session (yt-dlp). Make sure you're signed in at music.youtube.com";
+const NOTE: &str = "Reads only the few YouTube cookies it needs from your browser's profile. Make sure you're signed in at music.youtube.com";
 
-fn brand(arg: &str) -> theme::Rgb {
-    match arg.split(':').next().unwrap_or_default() {
+fn brand(browser: &str) -> theme::Rgb {
+    match browser {
         "firefox" => PEACH,
         "chrome" => YELLOW,
         "chromium" => SKY,
@@ -126,7 +126,7 @@ fn source_list(acc: &AccountPopup, logged_in: bool) -> List<'static> {
         .iter()
         .map(|src| {
             ListItem::new(Line::from(vec![
-                Span::styled("◉ ", fg(brand(&src.arg))),
+                Span::styled("◉ ", fg(brand(&src.browser))),
                 Span::styled(src.label.clone(), fg(TEXT)),
             ]))
         })

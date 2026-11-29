@@ -1,13 +1,14 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
 
-use super::{App, Direction, Edge, Hovered, QueueMode, RadioMode, ResultsFrom, Source};
-use crate::model::{LibrarySection, SearchKind, SearchResults, Track};
+use super::{App, Direction, Edge, Hovered, ResultsFrom, Source};
+use crate::model::{HomeSection, LibrarySection, SearchKind, SearchResults, Track};
 use crate::state::{AccountPopup, Advance, AuthStatus, Repeat, ToastLevel, View};
 
 const SEEK_SECS: i32 = 5;
 const VOLUME_STEP: u8 = 5;
 const VOLUME_MAX: u8 = 100;
+const PREFETCH_RADIUS: usize = 10;
 
 const fn cycled(index: usize, len: usize, direction: Direction) -> usize {
     match direction {
@@ -26,6 +27,34 @@ fn step(list: &mut ListState, len: usize, direction: Direction) {
         (Some(i), Direction::Backward) => i.saturating_sub(1),
     };
     list.select(Some(next));
+}
+
+fn around<T>(items: &[T], selected: Option<usize>) -> (Vec<Hovered>, Option<usize>)
+where
+    for<'a> Hovered: From<&'a T>,
+{
+    let start = selected.map_or(0, |i| i.saturating_sub(PREFETCH_RADIUS));
+    let end = (start + PREFETCH_RADIUS * 2 + 1).min(items.len());
+    let rows = items
+        .get(start..end)
+        .unwrap_or_default()
+        .iter()
+        .map(Hovered::from)
+        .collect();
+    (rows, selected.map(|i| i - start))
+}
+
+fn results_window(
+    results: Option<&SearchResults>,
+    selected: Option<usize>,
+) -> (Vec<Hovered>, Option<usize>) {
+    match results {
+        None => (Vec::new(), None),
+        Some(SearchResults::Songs(items)) => around(items, selected),
+        Some(SearchResults::Albums(items)) => around(items, selected),
+        Some(SearchResults::Artists(items)) => around(items, selected),
+        Some(SearchResults::Playlists(items)) => around(items, selected),
+    }
 }
 
 fn byte_index(text: &str, chars: usize) -> usize {
@@ -118,11 +147,13 @@ impl App {
     }
 
     fn on_command(&mut self, code: KeyCode) {
-        let library = self.data.view == View::Library;
+        let view = self.data.view;
         match code {
             KeyCode::Char(typed) => self.on_char(typed),
-            KeyCode::Tab if library => self.cycle_section(Direction::Forward),
-            KeyCode::BackTab if library => self.cycle_section(Direction::Backward),
+            KeyCode::Tab if view == View::Library => self.cycle_section(Direction::Forward),
+            KeyCode::BackTab if view == View::Library => self.cycle_section(Direction::Backward),
+            KeyCode::Tab if view == View::Home => self.cycle_home(Direction::Forward),
+            KeyCode::BackTab if view == View::Home => self.cycle_home(Direction::Backward),
             KeyCode::Tab => self.cycle_kind(Direction::Forward),
             KeyCode::BackTab => self.cycle_kind(Direction::Backward),
             KeyCode::Down => self.move_selection(Direction::Forward),
@@ -156,10 +187,11 @@ impl App {
             'q' => self.quit = true,
             '?' => self.data.show_help = true,
             '/' => self.focus_search(),
-            '1' => self.data.view = View::Search,
-            '2' => self.data.view = View::Queue,
-            '3' => self.data.view = View::Lyrics,
-            '4' => self.open_library(),
+            '1' => self.data.view = View::Home,
+            '2' => self.data.view = View::Search,
+            '3' => self.data.view = View::Queue,
+            '4' => self.data.view = View::Lyrics,
+            '5' => self.open_library(),
             'L' => self.open_account(),
             'j' => self.move_selection(Direction::Forward),
             'k' => self.move_selection(Direction::Backward),
@@ -190,7 +222,7 @@ impl App {
         } else if data.view == View::Search && data.search.results.is_some() {
             data.search.results = None;
         } else {
-            data.view = View::Search;
+            data.view = View::Home;
         }
     }
 
@@ -236,7 +268,7 @@ impl App {
             .selected_track()
             .or_else(|| self.data.queue.current_track().cloned())
         {
-            self.start_radio(seed, RadioMode::Replace);
+            self.start_mix(seed);
         }
     }
 
@@ -260,11 +292,7 @@ impl App {
     fn move_selection(&mut self, direction: Direction) {
         let (data, view) = (&self.data, &mut self.view);
         match data.view {
-            View::Search if data.search.results.is_none() => step(
-                &mut view.recommended_list,
-                data.recommended.tracks.len(),
-                direction,
-            ),
+            View::Home => step(&mut view.home_list, data.home.tracks().len(), direction),
             View::Search => step(
                 &mut view.search_list,
                 data.search.results.as_ref().map_or(0, SearchResults::len),
@@ -289,9 +317,7 @@ impl App {
     fn jump(&mut self, edge: Edge) {
         let (data, view) = (&self.data, &mut self.view);
         let (list, len) = match data.view {
-            View::Search if data.search.results.is_none() => {
-                (&mut view.recommended_list, data.recommended.tracks.len())
-            }
+            View::Home => (&mut view.home_list, data.home.tracks().len()),
             View::Search => (
                 &mut view.search_list,
                 data.search.results.as_ref().map_or(0, SearchResults::len),
@@ -313,11 +339,7 @@ impl App {
     pub(super) fn selected_track(&self) -> Option<Track> {
         let (data, view) = (&self.data, &self.view);
         match data.view {
-            View::Search if data.search.results.is_none() => data
-                .recommended
-                .tracks
-                .get(view.recommended_list.selected()?)
-                .cloned(),
+            View::Home => data.home.tracks().get(view.home_list.selected()?).cloned(),
             View::Search => match (&data.search.results, view.search_list.selected()) {
                 (Some(SearchResults::Songs(songs)), Some(i)) => songs.get(i).cloned(),
                 _ => None,
@@ -336,51 +358,31 @@ impl App {
         }
     }
 
-    pub(super) fn hovered(&self) -> Option<Hovered> {
+    pub(super) fn window(&self) -> (Vec<Hovered>, Option<usize>) {
         let (data, view) = (&self.data, &self.view);
-        let (results, i) = match data.view {
-            View::Search => (data.search.results.as_ref(), view.search_list.selected()),
-            View::Library => (data.library.items.as_ref(), view.library_list.selected()),
-            View::Lyrics => return None,
-            View::Browse | View::Queue => return self.selected_track().map(Hovered::from),
-        };
-        let Some(results) = results else {
-            return self.selected_track().map(Hovered::from);
-        };
-        let i = i?;
-        match results {
-            SearchResults::Songs(songs) => songs.get(i).cloned().map(Hovered::from),
-            SearchResults::Albums(albums) => albums.get(i).map(|album| Hovered {
-                key: album.id.clone(),
-                title: album.title.clone(),
-                subtitle: album.artists.clone(),
-                cover_url: album.cover_url.clone(),
-            }),
-            SearchResults::Artists(artists) => artists.get(i).map(|artist| Hovered {
-                key: artist.id.clone(),
-                title: artist.name.clone(),
-                subtitle: artist
-                    .subscribers
-                    .map_or_else(String::new, |count| format!("{count} subscribers")),
-                cover_url: artist.cover_url.clone(),
-            }),
-            SearchResults::Playlists(playlists) => playlists.get(i).map(|playlist| Hovered {
-                key: playlist.id.clone(),
-                title: playlist.title.clone(),
-                subtitle: playlist.owner.clone().unwrap_or_default(),
-                cover_url: playlist.cover_url.clone(),
-            }),
+        match data.view {
+            View::Home => around(data.home.tracks(), view.home_list.selected()),
+            View::Browse => around(&data.browse.tracks, view.browse_list.selected()),
+            View::Queue => around(&data.queue.tracks, view.queue_list.selected()),
+            View::Search => {
+                results_window(data.search.results.as_ref(), view.search_list.selected())
+            }
+            View::Library => {
+                results_window(data.library.items.as_ref(), view.library_list.selected())
+            }
+            View::Lyrics => (Vec::new(), None),
         }
     }
 
     fn activate(&mut self) {
         match self.data.view {
-            View::Search if self.data.search.results.is_none() => {
-                let Some(i) = self.view.recommended_list.selected() else {
+            View::Home => {
+                let Some(i) = self.view.home_list.selected() else {
                     return;
                 };
-                let songs = self.data.recommended.tracks.clone();
-                self.play_song(songs, i, QueueMode::Replace);
+                if let Some(seed) = self.data.home.tracks().get(i).cloned() {
+                    self.start_mix(seed);
+                }
             }
             View::Search => self.activate_result(ResultsFrom::Search),
             View::Library => self.activate_result(ResultsFrom::Library),
@@ -389,6 +391,7 @@ impl App {
                     return;
                 };
                 self.data.queue.tracks.clone_from(&self.data.browse.tracks);
+                self.data.queue.mix = None;
                 self.data.queue.reset_history();
                 self.play_index(i);
             }
@@ -411,12 +414,14 @@ impl App {
         };
         let target = match results {
             Some(SearchResults::Songs(songs)) => {
-                let songs = songs.clone();
-                let mode = match from {
-                    ResultsFrom::Library => QueueMode::Replace,
-                    ResultsFrom::Search => QueueMode::AfterCurrent,
-                };
-                self.play_song(songs, i, mode);
+                match from {
+                    ResultsFrom::Library => self.play_song(songs.clone(), i),
+                    ResultsFrom::Search => {
+                        if let Some(seed) = songs.get(i).cloned() {
+                            self.start_mix(seed);
+                        }
+                    }
+                }
                 return;
             }
             Some(SearchResults::Albums(albums)) => albums
@@ -439,23 +444,27 @@ impl App {
         }
     }
 
-    fn play_song(&mut self, songs: Vec<Track>, i: usize, mode: QueueMode) {
+    fn play_song(&mut self, songs: Vec<Track>, i: usize) {
         let queue = &mut self.data.queue;
-        let at = if mode == QueueMode::Replace {
-            queue.tracks = songs;
-            i
-        } else {
-            let Some(track) = songs.into_iter().nth(i) else {
-                return;
-            };
-            let at = queue
-                .current
-                .map_or(queue.tracks.len(), |current| current + 1);
-            queue.tracks.insert(at, track);
-            at
-        };
+        queue.tracks = songs;
+        queue.mix = None;
         queue.reset_history();
-        self.play_index(at);
+        self.play_index(i);
+    }
+
+    fn cycle_home(&mut self, direction: Direction) {
+        let all = HomeSection::ALL;
+        let current = all
+            .iter()
+            .position(|section| *section == self.data.home.section)
+            .unwrap_or(0);
+        if let Some(section) = all.get(cycled(current, all.len(), direction)) {
+            self.data.home.section = *section;
+        }
+        self.view.home_list = ListState::default();
+        self.view
+            .home_list
+            .select((!self.data.home.tracks().is_empty()).then_some(0));
     }
 
     fn cycle_section(&mut self, direction: Direction) {
@@ -486,10 +495,10 @@ impl App {
             }
             KeyCode::Enter if !popup.busy => {
                 if let Some(i) = self.view.account_list.selected() {
-                    match popup.sources.get(i).map(|source| source.arg.clone()) {
-                        Some(arg) => {
+                    match popup.sources.get(i).cloned() {
+                        Some(source) => {
                             popup.busy = true;
-                            self.login(arg);
+                            self.login(source);
                         }
                         None => self.logout(),
                     }

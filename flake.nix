@@ -12,9 +12,9 @@
       system:
       let
         pkgs = import nixpkgs { inherit system; };
-        runtimeDeps = [ pkgs.mpv pkgs.yt-dlp ];
+        runtimeDeps = [ pkgs.yt-dlp ];
         nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
-        buildInputs = [ pkgs.libpulseaudio pkgs.openssl ];
+        buildInputs = [ pkgs.alsa-lib pkgs.openssl ];
       in
       {
         packages.default = pkgs.rustPlatform.buildRustPackage {
@@ -23,6 +23,8 @@
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
           inherit nativeBuildInputs buildInputs;
+          # nixpkgs' cargo hook forces libsqlite3-sys to link a system sqlite; the bundled build is what we ship.
+          preBuild = "export LIBSQLITE3_SYS_USE_PKG_CONFIG=0";
           postInstall = ''
             wrapProgram $out/bin/ytmusic-tui --prefix PATH : ${pkgs.lib.makeBinPath runtimeDeps}
           '';

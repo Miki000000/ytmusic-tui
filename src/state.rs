@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use ratatui::widgets::ListState;
 use ratatui_image::protocol::StatefulProtocol;
 
-use crate::model::{CookieSource, LibrarySection, SearchKind, SearchResults, Track};
+use crate::model::{CookieSource, HomeSection, LibrarySection, SearchKind, SearchResults, Track};
 
 const DEFAULT_VOLUME: u8 = 80;
 const RNG_SEED_MASK: u64 = 0x9E37_79B9_0000_0001;
@@ -14,11 +14,20 @@ const XORSHIFT_LEFT_B: u32 = 17;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum View {
     #[default]
+    Home,
     Search,
     Browse,
     Queue,
     Lyrics,
     Library,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum More {
+    #[default]
+    Exhausted,
+    Available,
+    Loading,
 }
 
 #[derive(Debug, Default)]
@@ -30,13 +39,25 @@ pub struct SearchState {
     pub query: String,
     pub results: Option<SearchResults>,
     pub loading: bool,
+    pub more: More,
 }
 
 #[derive(Debug, Default)]
-pub struct Recommended {
-    pub label: String,
-    pub tracks: Vec<Track>,
+pub struct Home {
+    pub section: HomeSection,
+    pub listen_again: Vec<Track>,
+    pub for_you: Vec<Track>,
+    pub for_you_label: String,
     pub loading: bool,
+}
+
+impl Home {
+    pub fn tracks(&self) -> &[Track] {
+        match self.section {
+            HomeSection::ListenAgain => &self.listen_again,
+            HomeSection::ForYou => &self.for_you,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -53,6 +74,7 @@ pub struct LibraryState {
     pub section: LibrarySection,
     pub items: Option<SearchResults>,
     pub loading: bool,
+    pub more: More,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -84,6 +106,12 @@ pub enum Advance {
     Auto,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mix {
+    pub seed_id: String,
+    pub title: String,
+}
+
 #[derive(Debug, Default)]
 pub struct QueueState {
     pub tracks: Vec<Track>,
@@ -91,6 +119,7 @@ pub struct QueueState {
     pub shuffle: bool,
     pub repeat: Repeat,
     pub autoplay: bool,
+    pub mix: Option<Mix>,
     history: Vec<usize>,
     rng: u64,
     /// Shuffle pick promised by `peek_next`, so a prefetched track is the one that plays.
@@ -278,7 +307,7 @@ pub struct Preview {
 #[derive(Default)]
 pub struct ViewState {
     pub search_list: ListState,
-    pub recommended_list: ListState,
+    pub home_list: ListState,
     pub browse_list: ListState,
     pub library_list: ListState,
     pub queue_list: ListState,
@@ -297,7 +326,7 @@ pub struct Data {
     pub playback: Playback,
     pub lyrics: LyricsState,
     pub library: LibraryState,
-    pub recommended: Recommended,
+    pub home: Home,
     pub auth: AuthStatus,
     pub account: Option<AccountPopup>,
     pub preview: Option<Preview>,

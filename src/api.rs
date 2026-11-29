@@ -1,6 +1,11 @@
 use color_eyre::Result;
-use rustypipe::model::{AlbumItem, ArtistId, ArtistItem, MusicPlaylistItem, TrackItem};
+use rustypipe::client::ClientType;
+use rustypipe::model::paginator::Paginator;
+use rustypipe::model::{
+    AlbumItem, ArtistId, ArtistItem, HistoryItem, MusicPlaylistItem, TrackItem,
+};
 use rustypipe::{client::RustyPipe, model::Thumbnail};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 use crate::model::LibrarySection;
@@ -8,8 +13,10 @@ use crate::model::{Album, Artist, Collection, Playlist, SearchKind, SearchResult
 
 const HTTP_UNAUTHORIZED: u16 = 401;
 const HTTP_FORBIDDEN: u16 = 403;
+const HOME_BROWSE_ID: &str = "FEmusic_home";
+const LISTEN_AGAIN_BROWSE_ID: &str = "FEmusic_listen_again";
+const HOME_SECTIONS: &str = "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents";
 const PLAYLIST_LIMIT: usize = 300;
-const LIBRARY_LIMIT: usize = 200;
 
 #[derive(Clone)]
 pub struct Api {
@@ -85,6 +92,96 @@ fn playlist(playlist_item: MusicPlaylistItem) -> Playlist {
     }
 }
 
+fn shelf_is_listen_again(shelf: &Value) -> bool {
+    shelf
+        .pointer("/header/musicCarouselShelfBasicHeaderRenderer/moreContentButton/buttonRenderer/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(Value::as_str)
+        == Some(LISTEN_AGAIN_BROWSE_ID)
+}
+
+fn shelf_track(item: &Value) -> Option<Track> {
+    let card = item.get("musicTwoRowItemRenderer")?;
+    let id = card
+        .pointer("/navigationEndpoint/watchEndpoint/videoId")?
+        .as_str()?;
+    let title = card.pointer("/title/runs/0/text")?.as_str()?;
+    let runs = card.pointer("/subtitle/runs")?.as_array()?;
+    let artists = runs
+        .iter()
+        .filter(|run| run.pointer("/navigationEndpoint/browseEndpoint").is_some())
+        .filter_map(|run| run.get("text")?.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cover_url = card
+        .pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")?
+        .as_array()?
+        .iter()
+        .max_by_key(|thumb| thumb.get("width").and_then(Value::as_u64).unwrap_or(0))
+        .and_then(|thumb| thumb.get("url")?.as_str())
+        .map(str::to_owned);
+    Some(Track {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        artists,
+        album: None,
+        duration: None,
+        cover_url,
+    })
+}
+
+fn listen_again_tracks(home: &Value) -> Vec<Track> {
+    let Some(sections) = home.pointer(HOME_SECTIONS).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    sections
+        .iter()
+        .filter_map(|section| section.get("musicCarouselShelfRenderer"))
+        .find(|shelf| shelf_is_listen_again(shelf))
+        .and_then(|shelf| shelf.get("contents")?.as_array())
+        .map(|items| items.iter().filter_map(shelf_track).collect())
+        .unwrap_or_default()
+}
+
+#[derive(Debug)]
+pub enum Pager {
+    Songs(Paginator<TrackItem>),
+    History(Paginator<HistoryItem<TrackItem>>),
+    Albums(Paginator<AlbumItem>),
+    Artists(Paginator<ArtistItem>),
+    Playlists(Paginator<MusicPlaylistItem>),
+}
+
+#[derive(Debug)]
+pub struct Page {
+    pub results: SearchResults,
+    pub pager: Option<Pager>,
+}
+
+fn page_of<T, U>(
+    mut page: Paginator<T>,
+    convert: fn(T) -> U,
+    wrap: fn(Vec<U>) -> SearchResults,
+    pager: fn(Paginator<T>) -> Pager,
+) -> Page {
+    let items = std::mem::take(&mut page.items)
+        .into_iter()
+        .map(convert)
+        .collect();
+    Page {
+        results: wrap(items),
+        pager: page.ctoken.is_some().then(|| pager(page)),
+    }
+}
+
+fn songs_page(page: Paginator<TrackItem>) -> Page {
+    page_of(
+        page,
+        |item| track(item, None),
+        SearchResults::Songs,
+        Pager::Songs,
+    )
+}
+
 pub fn is_auth_error(error: &color_eyre::Report) -> bool {
     use rustypipe::error::Error;
     matches!(
@@ -105,43 +202,55 @@ impl Api {
         })
     }
 
-    pub async fn search(&self, kind: SearchKind, query: &str) -> Result<SearchResults> {
+    pub async fn search(&self, kind: SearchKind, query: &str) -> Result<Page> {
         let client = self.rp.query();
         Ok(match kind {
-            SearchKind::Songs => SearchResults::Songs(tracks(
-                client.music_search_tracks(query).await?.items.items,
-                None,
-            )),
-            SearchKind::Albums => SearchResults::Albums(
-                client
-                    .music_search_albums(query)
-                    .await?
-                    .items
-                    .items
-                    .into_iter()
-                    .map(album)
-                    .collect(),
+            SearchKind::Songs => songs_page(client.music_search_tracks(query).await?.items),
+            SearchKind::Albums => page_of(
+                client.music_search_albums(query).await?.items,
+                album,
+                SearchResults::Albums,
+                Pager::Albums,
             ),
-            SearchKind::Artists => SearchResults::Artists(
-                client
-                    .music_search_artists(query)
-                    .await?
-                    .items
-                    .items
-                    .into_iter()
-                    .map(artist)
-                    .collect(),
+            SearchKind::Artists => page_of(
+                client.music_search_artists(query).await?.items,
+                artist,
+                SearchResults::Artists,
+                Pager::Artists,
             ),
-            SearchKind::Playlists => SearchResults::Playlists(
-                client
-                    .music_search_playlists(query, false)
-                    .await?
-                    .items
-                    .items
-                    .into_iter()
-                    .map(playlist)
-                    .collect(),
+            SearchKind::Playlists => page_of(
+                client.music_search_playlists(query, false).await?.items,
+                playlist,
+                SearchResults::Playlists,
+                Pager::Playlists,
             ),
+        })
+    }
+
+    pub async fn more(&self, pager: Pager) -> Result<Option<Page>> {
+        let query = self.rp.query();
+        Ok(match pager {
+            Pager::Songs(page) => page.next(&query).await?.map(songs_page),
+            Pager::History(page) => page.next(&query).await?.map(|next| {
+                page_of(
+                    next,
+                    |entry| track(entry.item, None),
+                    SearchResults::Songs,
+                    Pager::History,
+                )
+            }),
+            Pager::Albums(page) => page
+                .next(&query)
+                .await?
+                .map(|next| page_of(next, album, SearchResults::Albums, Pager::Albums)),
+            Pager::Artists(page) => page
+                .next(&query)
+                .await?
+                .map(|next| page_of(next, artist, SearchResults::Artists, Pager::Artists)),
+            Pager::Playlists(page) => page
+                .next(&query)
+                .await?
+                .map(|next| page_of(next, playlist, SearchResults::Playlists, Pager::Playlists)),
         })
     }
 
@@ -207,6 +316,20 @@ impl Api {
         Ok(Some(query.music_lyrics(id).await?.body))
     }
 
+    pub async fn listen_again(&self) -> Result<Vec<Track>> {
+        let raw = self
+            .rp
+            .query()
+            .authenticated()
+            .raw(
+                ClientType::DesktopMusic,
+                "browse",
+                &json!({ "browseId": HOME_BROWSE_ID }),
+            )
+            .await?;
+        Ok(listen_again_tracks(&serde_json::from_str(&raw)?))
+    }
+
     pub async fn recommended(&self, personal: bool) -> Result<(&'static str, Vec<Track>)> {
         if personal && let Ok(picks) = self.personal_picks().await {
             return Ok(picks);
@@ -230,41 +353,38 @@ impl Api {
         Ok(self.rp.user_auth_set_cookie_txt(netscape_cookies).await?)
     }
 
-    pub async fn deauthenticate(&self) {
-        drop(self.rp.user_auth_remove_cookie().await);
+    pub async fn deauthenticate(&self) -> Result<()> {
+        Ok(self.rp.user_auth_remove_cookie().await?)
     }
 
-    pub async fn library(&self, section: LibrarySection) -> Result<SearchResults> {
+    pub async fn library(&self, section: LibrarySection) -> Result<Page> {
         let query = self.rp.query();
         Ok(match section {
-            LibrarySection::Liked => {
-                let mut liked = query.music_liked_tracks().await?;
-                liked.tracks.extend_limit(&query, PLAYLIST_LIMIT).await?;
-                SearchResults::Songs(tracks(liked.tracks.items, None))
-            }
-            LibrarySection::History => {
-                let mut history = query.music_history().await?;
-                history.extend_limit(&query, LIBRARY_LIMIT).await?;
-                SearchResults::Songs(tracks(
-                    history.items.into_iter().map(|i| i.item).collect(),
-                    None,
-                ))
-            }
-            LibrarySection::Playlists => {
-                let mut saved = query.music_saved_playlists().await?;
-                saved.extend_limit(&query, LIBRARY_LIMIT).await?;
-                SearchResults::Playlists(saved.items.into_iter().map(playlist).collect())
-            }
-            LibrarySection::Albums => {
-                let mut saved = query.music_saved_albums().await?;
-                saved.extend_limit(&query, LIBRARY_LIMIT).await?;
-                SearchResults::Albums(saved.items.into_iter().map(album).collect())
-            }
-            LibrarySection::Artists => {
-                let mut saved = query.music_saved_artists().await?;
-                saved.extend_limit(&query, LIBRARY_LIMIT).await?;
-                SearchResults::Artists(saved.items.into_iter().map(artist).collect())
-            }
+            LibrarySection::Liked => songs_page(query.music_liked_tracks().await?.tracks),
+            LibrarySection::History => page_of(
+                query.music_history().await?,
+                |entry| track(entry.item, None),
+                SearchResults::Songs,
+                Pager::History,
+            ),
+            LibrarySection::Playlists => page_of(
+                query.music_saved_playlists().await?,
+                playlist,
+                SearchResults::Playlists,
+                Pager::Playlists,
+            ),
+            LibrarySection::Albums => page_of(
+                query.music_saved_albums().await?,
+                album,
+                SearchResults::Albums,
+                Pager::Albums,
+            ),
+            LibrarySection::Artists => page_of(
+                query.music_saved_artists().await?,
+                artist,
+                SearchResults::Artists,
+                Pager::Artists,
+            ),
         })
     }
 }

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::model::CookieSource;
+use crate::model::{CookieSource, CookieStore, Keyring};
 
 const FIREFOX_FAMILY: [(&str, &str); 5] = [
     ("Firefox", ".mozilla/firefox"),
@@ -10,13 +10,67 @@ const FIREFOX_FAMILY: [(&str, &str); 5] = [
     ("Waterfox", ".waterfox"),
 ];
 
-const CHROMIUM_FAMILY: [(&str, &str, &str); 6] = [
-    ("Chrome", "google-chrome", "chrome"),
-    ("Chromium", "chromium", "chromium"),
-    ("Brave", "BraveSoftware/Brave-Browser", "brave"),
-    ("Edge", "microsoft-edge", "edge"),
-    ("Vivaldi", "vivaldi", "vivaldi"),
-    ("Opera", "opera", "opera"),
+struct Chromium {
+    label: &'static str,
+    config_dir: &'static str,
+    keyring: Keyring,
+}
+
+const CHROMIUM_FAMILY: [Chromium; 6] = [
+    Chromium {
+        label: "Chrome",
+        config_dir: "google-chrome",
+        keyring: Keyring {
+            wallet_folder: "Chrome Keys",
+            entry: "Chrome Safe Storage",
+            application: "chrome",
+        },
+    },
+    Chromium {
+        label: "Chromium",
+        config_dir: "chromium",
+        keyring: Keyring {
+            wallet_folder: "Chromium Keys",
+            entry: "Chromium Safe Storage",
+            application: "chromium",
+        },
+    },
+    Chromium {
+        label: "Brave",
+        config_dir: "BraveSoftware/Brave-Browser",
+        keyring: Keyring {
+            wallet_folder: "Brave Keys",
+            entry: "Brave Safe Storage",
+            application: "brave",
+        },
+    },
+    Chromium {
+        label: "Edge",
+        config_dir: "microsoft-edge",
+        keyring: Keyring {
+            wallet_folder: "Microsoft Edge Keys",
+            entry: "Microsoft Edge Safe Storage",
+            application: "microsoft-edge",
+        },
+    },
+    Chromium {
+        label: "Vivaldi",
+        config_dir: "vivaldi",
+        keyring: Keyring {
+            wallet_folder: "Vivaldi Keys",
+            entry: "Vivaldi Safe Storage",
+            application: "vivaldi",
+        },
+    },
+    Chromium {
+        label: "Opera",
+        config_dir: "opera",
+        keyring: Keyring {
+            wallet_folder: "Opera Keys",
+            entry: "Opera Safe Storage",
+            application: "opera",
+        },
+    },
 ];
 
 struct Section {
@@ -86,49 +140,86 @@ fn firefox_profiles(root: &Path) -> Vec<(String, PathBuf)> {
     profiles.into_iter().map(|(_, n, d)| (n, d)).collect()
 }
 
-pub fn detect() -> Vec<CookieSource> {
-    let mut sources = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        let mut roots: Vec<(&str, PathBuf)> = FIREFOX_FAMILY
-            .iter()
-            .map(|(name, dir)| (*name, home.join(dir)))
-            .collect();
-        if let Some(config) = dirs::config_dir() {
-            roots.push(("Zen", config.join("zen")));
-        }
-        for (name, root) in roots {
-            for (profile, dir) in firefox_profiles(&root) {
-                sources.push(CookieSource {
-                    label: format!("{name} · {profile}"),
-                    arg: format!("firefox:{}", dir.display()),
-                });
+fn chromium_profiles(root: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut profiles: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name != "Default" && !name.starts_with("Profile ") {
+                return None;
             }
-        }
+            let db = ["Network/Cookies", "Cookies"]
+                .iter()
+                .map(|relative| entry.path().join(relative))
+                .find(|path| path.is_file())?;
+            Some((name, db))
+        })
+        .collect();
+    profiles.sort();
+    profiles
+}
+
+fn firefox_sources(home: &Path, config: Option<&Path>) -> Vec<CookieSource> {
+    let mut roots: Vec<(&str, PathBuf)> = FIREFOX_FAMILY
+        .iter()
+        .map(|(name, dir)| (*name, home.join(dir)))
+        .collect();
+    if let Some(config) = config {
+        roots.push(("Zen", config.join("zen")));
     }
-    if let Some(config) = dirs::config_dir() {
-        for (label, dir, arg) in CHROMIUM_FAMILY {
-            if config.join(dir).is_dir() {
-                sources.push(CookieSource {
-                    label: label.to_owned(),
-                    arg: arg.to_owned(),
-                });
-            }
+    let mut sources = Vec::new();
+    for (name, root) in roots {
+        for (profile, dir) in firefox_profiles(&root) {
+            sources.push(CookieSource {
+                label: format!("{name} · {profile}"),
+                browser: name.to_lowercase(),
+                store: CookieStore::Firefox { profile: dir },
+            });
         }
     }
     sources
 }
 
-pub fn resolve(name: &str) -> String {
-    detect()
-        .into_iter()
-        .find(|s| {
-            s.arg == name
-                || s.label
-                    .split(" · ")
-                    .next()
-                    .is_some_and(|b| b.eq_ignore_ascii_case(name))
-        })
-        .map_or_else(|| name.to_owned(), |s| s.arg)
+fn chromium_sources(config: &Path) -> Vec<CookieSource> {
+    let mut sources = Vec::new();
+    for browser in CHROMIUM_FAMILY {
+        for (profile, db) in chromium_profiles(&config.join(browser.config_dir)) {
+            let label = if profile == "Default" {
+                browser.label.to_owned()
+            } else {
+                format!("{} · {profile}", browser.label)
+            };
+            sources.push(CookieSource {
+                label,
+                browser: browser.label.to_lowercase(),
+                store: CookieStore::Chromium {
+                    db,
+                    keyring: browser.keyring,
+                },
+            });
+        }
+    }
+    sources
+}
+
+pub fn detect() -> Vec<CookieSource> {
+    let config = dirs::config_dir();
+    let mut sources = dirs::home_dir()
+        .map(|home| firefox_sources(&home, config.as_deref()))
+        .unwrap_or_default();
+    if let Some(config) = &config {
+        sources.extend(chromium_sources(config));
+    }
+    sources
+}
+
+pub fn resolve(name: &str) -> Option<CookieSource> {
+    detect().into_iter().find(|source| {
+        source.browser.eq_ignore_ascii_case(name) || source.label.eq_ignore_ascii_case(name)
+    })
 }
 
 #[cfg(test)]

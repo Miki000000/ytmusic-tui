@@ -4,17 +4,16 @@ use std::path::{Path, PathBuf};
 
 use color_eyre::Result;
 use color_eyre::eyre::{bail, eyre};
-use tokio::process::Command;
+mod browser_cookies;
+
+use browser_cookies::{COOKIE_HOST, YOUTUBE_MUSIC_COOKIES};
 
 use crate::api::Api;
+use crate::model::CookieSource;
 
 const NETSCAPE_FIELDS: usize = 7;
 const NETSCAPE_NAME_FIELD: usize = 5;
 const NETSCAPE_HEADER: &str = "# Netscape HTTP Cookie File\n";
-
-fn runtime_dir() -> PathBuf {
-    dirs::runtime_dir().unwrap_or_else(std::env::temp_dir)
-}
 
 fn stored_path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("ytmusic-tui").join("cookies.txt"))
@@ -41,7 +40,28 @@ fn fields(line: &str) -> Vec<&str> {
     line.split('\t').collect()
 }
 
-/// Drops every cookie that is not a youtube.com one, so unrelated sessions never touch disk.
+fn to_netscape(cookies: &[browser_cookies::Cookie]) -> String {
+    let mut out = String::from(NETSCAPE_HEADER);
+    for cookie in cookies {
+        let prefix = if cookie.http_only { "#HttpOnly_" } else { "" };
+        let secure = if cookie.secure { "TRUE" } else { "FALSE" };
+        let line = [
+            format!("{prefix}{COOKIE_HOST}"),
+            "TRUE".to_owned(),
+            cookie.path.clone(),
+            secure.to_owned(),
+            cookie.expires.to_string(),
+            cookie.name.clone(),
+            cookie.value.clone(),
+        ]
+        .join("\t");
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Keeps only the allowlisted names on the `.youtube.com` host, so nothing else is ever stored.
 fn youtube_only(netscape: &str) -> String {
     let mut out = String::from(NETSCAPE_HEADER);
     for line in netscape.lines() {
@@ -49,8 +69,13 @@ fn youtube_only(netscape: &str) -> String {
         let domain = columns
             .first()
             .map_or("", |d| d.trim_start_matches("#HttpOnly_"));
+        let name = columns
+            .get(NETSCAPE_NAME_FIELD)
+            .copied()
+            .unwrap_or_default();
         if columns.len() >= NETSCAPE_FIELDS
-            && domain.trim_start_matches('.').ends_with("youtube.com")
+            && domain == COOKIE_HOST
+            && YOUTUBE_MUSIC_COOKIES.contains(&name)
         {
             out.push_str(line);
             out.push('\n');
@@ -78,48 +103,24 @@ fn store(text: &str) -> Result<()> {
     )
 }
 
-pub fn forget() {
-    if let Some(path) = stored_path() {
-        drop(std::fs::remove_file(path));
+pub fn forget() -> Result<()> {
+    let Some(path) = stored_path() else {
+        return Ok(());
+    };
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        Ok(()) | Err(_) => Ok(()),
     }
 }
 
-fn take_extracted(path: &Path) -> Result<String> {
-    let text = std::fs::read_to_string(path)?;
-    drop(std::fs::remove_file(path));
-    Ok(text)
-}
-
-/// `browser` is passed to yt-dlp as is, so `firefox:/path/to/profile` selects a profile.
-pub async fn extract(browser: &str) -> Result<String> {
-    let scratch = runtime_dir().join(format!("ytmusic-tui-{}-extract.txt", std::process::id()));
-    // Seed the header because yt-dlp refuses a cookie file that is empty or lacks it.
-    let seed = scratch.clone();
-    tokio::task::spawn_blocking(move || write_private(&seed, NETSCAPE_HEADER)).await??;
-    let output = Command::new("yt-dlp")
-        .args(["--cookies-from-browser", browser, "--cookies"])
-        .arg(&scratch)
-        .args([
-            "--skip-download",
-            "--no-warnings",
-            "https://music.youtube.com",
-        ])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .map_err(|e| eyre!("could not run yt-dlp: {e}"))?;
-    let text = tokio::task::spawn_blocking(move || take_extracted(&scratch)).await??;
-    if has_sapisid(&text) {
-        return Ok(youtube_only(&text));
+pub async fn extract(source: CookieSource) -> Result<String> {
+    let label = source.label.clone();
+    let cookies =
+        tokio::task::spawn_blocking(move || browser_cookies::read(&source.store)).await??;
+    if cookies.is_empty() {
+        bail!("{label}: no signed-in YouTube session found");
     }
-    // The exit status is not checked because yt-dlp exits non-zero on the bare homepage URL even when the dump worked.
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let reason = stderr
-        .lines()
-        .rev()
-        .find(|l| l.contains("ERROR") && !l.contains("Unsupported URL"))
-        .unwrap_or("no signed-in YouTube session found");
-    bail!("{browser}: {}", reason.trim_start_matches("ERROR: "))
+    Ok(to_netscape(&cookies))
 }
 
 pub async fn login(api: &Api, netscape: &str) -> Result<()> {
@@ -145,11 +146,12 @@ pub async fn cli(args: &[String]) -> Result<bool> {
         "login" => {
             let netscape = match (args.get(1).map(String::as_str), args.get(2)) {
                 (Some("--browser"), Some(browser)) => {
-                    let browser = browser.clone();
-                    let resolved =
-                        tokio::task::spawn_blocking(move || crate::browsers::resolve(&browser))
-                            .await?;
-                    extract(&resolved).await?
+                    let name = browser.clone();
+                    let source =
+                        tokio::task::spawn_blocking(move || crate::browsers::resolve(&name))
+                            .await?
+                            .ok_or_else(|| eyre!("no browser profile named `{browser}` found"))?;
+                    extract(source).await?
                 }
                 (Some("--cookies"), Some(file)) => {
                     let file = file.clone();
@@ -160,13 +162,16 @@ pub async fn cli(args: &[String]) -> Result<bool> {
             login(&api, &netscape).await?;
             let liked = api.library(crate::model::LibrarySection::Liked).await;
             match liked {
-                Ok(items) => println!("Logged in ({} liked songs)", items.len()),
+                Ok(items) => println!(
+                    "Logged in ({} liked songs on the first page)",
+                    items.results.len()
+                ),
                 Err(error) => println!("Logged in, but the library could not be read: {error}"),
             }
         }
         "logout" => {
-            api.deauthenticate().await;
-            tokio::task::spawn_blocking(forget).await?;
+            api.deauthenticate().await?;
+            tokio::task::spawn_blocking(forget).await??;
             println!("Logged out");
         }
         other => bail!("unknown command `{other}` (expected login or logout)"),
@@ -179,14 +184,20 @@ mod tests {
     use super::{has_sapisid, youtube_only};
 
     #[test]
-    fn keeps_only_youtube_cookies() {
+    fn keeps_only_allowlisted_youtube_cookies() {
         let raw = "# Netscape HTTP Cookie File\n\
             .google.com\tTRUE\t/\tTRUE\t0\tSID\tx\n\
             #HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tx\n\
-            .youtube.com\tTRUE\t/\tTRUE\t0\tPREF\ty\n";
+            .youtube.com\tTRUE\t/\tTRUE\t0\tPREF\ty\n\
+            www.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-3PSID\tz\n";
         let kept = youtube_only(raw);
-        assert!(has_sapisid(&kept));
-        assert!(!kept.contains("google.com"));
-        assert_eq!(kept.lines().count(), 3);
+        assert!(has_sapisid(&kept), "SAPISID kept");
+        assert!(!kept.contains("google.com"), "foreign host dropped");
+        assert!(!kept.contains("PREF"), "non-allowlisted name dropped");
+        assert!(
+            !kept.contains("www.youtube.com"),
+            "other youtube hosts dropped"
+        );
+        assert_eq!(kept.lines().count(), 2, "header plus one cookie");
     }
 }

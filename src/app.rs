@@ -1,6 +1,8 @@
+mod covers;
 mod keys;
 mod prefetch;
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
@@ -12,45 +14,60 @@ use ratatui_image::picker::Picker;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{MissedTickBehavior, interval};
 
-use crate::api::{self, Api};
+use crate::api::{self, Api, Page, Pager};
 use crate::auth;
-use crate::model::{Collection, LibrarySection, SearchResults, Track};
+use crate::model::{
+    Album, Artist, Collection, CookieSource, LibrarySection, Playlist, SearchResults, Track,
+};
 use crate::player::{Player, PlayerEvent};
 use crate::state::{
-    Advance, AuthStatus, Data, PlayStatus, Preview, Toast, ToastLevel, View, ViewState,
+    Advance, AuthStatus, Data, Mix, More, PlayStatus, Preview, Toast, ToastLevel, View, ViewState,
 };
 use crate::visualizer::Visualizer;
 use crate::{art, ui};
 use ratatui::widgets::ListState;
 
-const PREVIEW_CACHE: usize = 32;
 const TICK_INTERVAL: Duration = Duration::from_millis(33);
-const HOVER_DELAY: Duration = Duration::from_millis(300);
+const LOAD_MORE_MARGIN: usize = 5;
 const BANDS: usize = 64;
 const TOAST_TTL: Duration = Duration::from_secs(4);
 const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
 
 #[derive(Debug)]
 enum Msg {
-    Search(u64, Result<SearchResults, String>),
-    Browse(u64, Result<Collection, String>),
-    Lyrics(String, Result<Option<String>, String>),
-    Cover(String, Result<DynamicImage, String>),
-    PreviewCover(String, Result<DynamicImage, String>),
-    Login(Result<(), String>),
-    Stream(String, Option<String>),
-    Recommended(Result<(String, Vec<Track>), String>),
+    Search(u64, Result<Page>),
+    Browse(u64, Result<Collection>),
+    Lyrics(String, Result<Option<String>>),
+    Cover(String, Result<DynamicImage>),
+    PreviewCover(String, Result<DynamicImage>),
+    Login(Result<()>),
+    SignedOut(Result<()>),
+    Home(HomeLoad),
     Session(bool),
     Library {
         section: LibrarySection,
-        result: Result<SearchResults, String>,
+        seq: u64,
+        result: Result<Page>,
         expired: bool,
     },
+    More(MoreFor, Result<Option<Page>>),
     Radio {
         seed: Track,
         mode: RadioMode,
-        tracks: Result<Vec<Track>, String>,
+        tracks: Result<Vec<Track>>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoreFor {
+    Search(u64),
+    Library(LibrarySection, u64),
+}
+
+#[derive(Debug)]
+struct HomeLoad {
+    listen_again: Result<Vec<Track>>,
+    for_you: Result<(String, Vec<Track>)>,
 }
 
 struct Hovered {
@@ -62,8 +79,8 @@ struct Hovered {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RadioMode {
-    Replace,
-    Append,
+    Mix,
+    Autoplay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,12 +93,6 @@ enum Direction {
 enum Edge {
     Top,
     Bottom,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QueueMode {
-    Replace,
-    AfterCurrent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,18 +119,18 @@ struct App {
     tx: UnboundedSender<Msg>,
     paused: bool,
     failures: usize,
-    streams: prefetch::Streams,
-    direct: Option<String>,
     hover: Option<(String, Instant)>,
-    preview_hover: Option<(String, Instant)>,
-    preview_cache: Vec<(String, DynamicImage)>,
+    covers: covers::Covers,
     origin: View,
     search_seq: u64,
+    library_seq: u64,
+    search_pager: Option<Pager>,
+    library_pager: Option<Pager>,
     browse_seq: u64,
     quit: bool,
 }
 
-pub async fn run() -> Result<()> {
+pub async fn run(ytdlp: PathBuf) -> Result<()> {
     // tmux never answers the capability query, so skip it there: the abandoned reader thread
     // would swallow keystrokes. Elsewhere the query must run before `ratatui::init`.
     let picker = if std::env::var_os("TMUX").is_some() {
@@ -130,13 +141,14 @@ pub async fn run() -> Result<()> {
             .unwrap_or_else(|_| Picker::halfblocks())
     };
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, picker).await;
+    let result = event_loop(&mut terminal, picker, ytdlp).await;
     ratatui::restore();
     result
 }
 
 fn new_app(
     picker: Picker,
+    ytdlp: PathBuf,
 ) -> Result<(App, UnboundedReceiver<Msg>, UnboundedReceiver<PlayerEvent>)> {
     let (tx, rx) = unbounded_channel();
     let mut data = Data {
@@ -144,47 +156,39 @@ fn new_app(
         ..Data::default()
     };
     data.queue.autoplay = true;
-    let (player, player_rx) = match Player::spawn(data.playback.volume) {
-        Ok((player, events)) => (Some(player), events),
-        Err(error) => {
-            data.toast = Some(Toast {
-                text: format!("mpv unavailable: {error}"),
-                level: ToastLevel::Error,
-                since: Instant::now(),
-            });
-            (None, unbounded_channel().1)
-        }
-    };
+    let api = Api::new()?;
+    let viz = Visualizer::new();
+    let (player, player_rx) = Player::spawn(data.playback.volume, viz.tap(), ytdlp);
     let app = App {
         data,
         view: ViewState::default(),
-        api: Api::new()?,
+        api,
         http: reqwest::Client::new(),
         picker,
-        player,
-        viz: Visualizer::spawn(),
+        player: Some(player),
+        viz,
         tx,
         paused: false,
         failures: 0,
-        streams: prefetch::Streams::new(),
-        direct: None,
         hover: None,
-        preview_hover: None,
-        preview_cache: Vec::new(),
+        covers: covers::Covers::default(),
         origin: View::Search,
         search_seq: 0,
+        library_seq: 0,
+        search_pager: None,
+        library_pager: None,
         browse_seq: 0,
         quit: false,
     };
     Ok((app, rx, player_rx))
 }
 
-async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker) -> Result<()> {
-    let (mut app, mut rx, mut player_rx) = new_app(picker)?;
+async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker, ytdlp: PathBuf) -> Result<()> {
+    let (mut app, mut rx, mut player_rx) = new_app(picker, ytdlp)?;
     if let Some(cookies) = tokio::task::spawn_blocking(auth::load).await? {
         app.start_session(cookies);
     } else {
-        app.load_recommended();
+        app.load_home();
     }
     let mut events = EventStream::new();
     let mut tick = interval(TICK_INTERVAL);
@@ -207,13 +211,48 @@ async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker) -> Result<()
     Ok(())
 }
 
-impl From<Track> for Hovered {
-    fn from(track: Track) -> Self {
+impl From<&Track> for Hovered {
+    fn from(track: &Track) -> Self {
         Self {
-            key: track.id,
-            title: track.title,
-            subtitle: track.artists,
-            cover_url: track.cover_url,
+            key: track.id.clone(),
+            title: track.title.clone(),
+            subtitle: track.artists.clone(),
+            cover_url: track.cover_url.clone(),
+        }
+    }
+}
+
+impl From<&Album> for Hovered {
+    fn from(album: &Album) -> Self {
+        Self {
+            key: album.id.clone(),
+            title: album.title.clone(),
+            subtitle: album.artists.clone(),
+            cover_url: album.cover_url.clone(),
+        }
+    }
+}
+
+impl From<&Artist> for Hovered {
+    fn from(artist: &Artist) -> Self {
+        Self {
+            key: artist.id.clone(),
+            title: artist.name.clone(),
+            subtitle: artist
+                .subscribers
+                .map_or_else(String::new, |count| format!("{count} subscribers")),
+            cover_url: artist.cover_url.clone(),
+        }
+    }
+}
+
+impl From<&Playlist> for Hovered {
+    fn from(playlist: &Playlist) -> Self {
+        Self {
+            key: playlist.id.clone(),
+            title: playlist.title.clone(),
+            subtitle: playlist.owner.clone().unwrap_or_default(),
+            cover_url: playlist.cover_url.clone(),
         }
     }
 }
@@ -222,7 +261,9 @@ impl App {
     fn spawn(&self, fut: impl Future<Output = Msg> + Send + 'static) {
         let tx = self.tx.clone();
         drop(tokio::spawn(async move {
-            drop(tx.send(fut.await));
+            if tx.send(fut.await).is_err() {
+                // The receiver is gone only while the app quits, so a late result is rightly discarded.
+            }
         }));
     }
 
@@ -245,8 +286,12 @@ impl App {
             self.data.toast = None;
         }
         self.prefetch_hovered();
-        self.update_preview();
+        self.update_covers();
+        self.load_more();
         let playing = self.data.playback.status == PlayStatus::Playing;
+        if playing {
+            self.prefetch_next();
+        }
         self.viz.fill(&mut self.data.spectrum, playing);
         self.data.spectrum_live = self.viz.is_live();
     }
@@ -271,40 +316,129 @@ impl App {
             {
                 self.view.cover = Some(self.picker.new_resize_protocol(img));
             }
-            Msg::PreviewCover(key, Ok(img)) => self.on_preview_cover(key, img),
+            Msg::PreviewCover(key, result) => self.on_preview_cover(key, result),
             Msg::Login(result) => self.on_login(result),
-            Msg::Stream(id, url) => self.streams.finish(id, url),
-            Msg::Recommended(result) => self.on_recommended(result),
+            Msg::SignedOut(Err(error)) => self.toast(
+                ToastLevel::Error,
+                format!("Could not clear the stored session: {error}"),
+            ),
+            Msg::Home(load) => self.on_home(load),
             Msg::Session(ok) => self.on_session(ok),
             Msg::Library {
                 section,
+                seq,
                 result,
                 expired,
-            } if section == self.data.library.section => self.on_library(result, expired),
-            Msg::Radio { seed, mode, tracks } => self.on_radio(seed, mode, tracks),
+            } if section == self.data.library.section && seq == self.library_seq => {
+                self.on_library(result, expired);
+            }
+            Msg::More(target, result) => self.on_more(target, result),
+            Msg::Radio { seed, mode, tracks } => self.on_radio(&seed.id, mode, tracks),
             Msg::Search(..)
             | Msg::Browse(..)
             | Msg::Lyrics(..)
             | Msg::Cover(..)
-            | Msg::PreviewCover(_, Err(_))
+            | Msg::SignedOut(Ok(()))
             | Msg::Library { .. } => {}
         }
     }
 
-    fn on_search(&mut self, result: Result<SearchResults, String>) {
+    const fn more_state(has_pager: bool) -> More {
+        if has_pager {
+            More::Available
+        } else {
+            More::Exhausted
+        }
+    }
+
+    fn on_search(&mut self, result: Result<Page>) {
         self.data.search.loading = false;
         match result {
-            Ok(results) => {
+            Ok(page) => {
                 self.view
                     .search_list
-                    .select((!results.is_empty()).then_some(0));
-                self.data.search.results = Some(results);
+                    .select((!page.results.is_empty()).then_some(0));
+                self.data.search.more = Self::more_state(page.pager.is_some());
+                self.search_pager = page.pager;
+                self.data.search.results = Some(page.results);
             }
             Err(error) => self.toast(ToastLevel::Error, format!("Search failed: {error}")),
         }
     }
 
-    fn on_browse(&mut self, result: Result<Collection, String>) {
+    fn on_more(&mut self, target: MoreFor, result: Result<Option<Page>>) {
+        let (current, results, pager_slot, more) = match target {
+            MoreFor::Search(seq) => (
+                seq == self.search_seq,
+                &mut self.data.search.results,
+                &mut self.search_pager,
+                &mut self.data.search.more,
+            ),
+            MoreFor::Library(section, seq) => (
+                section == self.data.library.section && seq == self.library_seq,
+                &mut self.data.library.items,
+                &mut self.library_pager,
+                &mut self.data.library.more,
+            ),
+        };
+        if !current {
+            return;
+        }
+        match result {
+            Ok(Some(page)) => {
+                if let Some(items) = results {
+                    items.extend(page.results);
+                }
+                *more = Self::more_state(page.pager.is_some());
+                *pager_slot = page.pager;
+            }
+            Ok(None) => *more = More::Exhausted,
+            Err(error) => {
+                *more = More::Exhausted;
+                self.toast(ToastLevel::Error, format!("Loading more failed: {error}"));
+            }
+        }
+    }
+
+    fn load_more(&mut self) {
+        let (target, pager, selected, len, more) = match self.data.view {
+            View::Search => (
+                MoreFor::Search(self.search_seq),
+                &mut self.search_pager,
+                self.view.search_list.selected(),
+                self.data
+                    .search
+                    .results
+                    .as_ref()
+                    .map_or(0, SearchResults::len),
+                &mut self.data.search.more,
+            ),
+            View::Library => (
+                MoreFor::Library(self.data.library.section, self.library_seq),
+                &mut self.library_pager,
+                self.view.library_list.selected(),
+                self.data
+                    .library
+                    .items
+                    .as_ref()
+                    .map_or(0, SearchResults::len),
+                &mut self.data.library.more,
+            ),
+            View::Home | View::Browse | View::Queue | View::Lyrics => return,
+        };
+        let near_end = selected.is_some_and(|row| row + LOAD_MORE_MARGIN >= len);
+        if *more != More::Available || !near_end {
+            return;
+        }
+        let Some(pager) = pager.take() else {
+            return;
+        };
+        *more = More::Loading;
+        let api = self.api.clone();
+        self.spawn(async move { Msg::More(target, api.more(pager).await) });
+    }
+
+    fn on_browse(&mut self, result: Result<Collection>) {
         self.data.browse.loading = false;
         match result {
             Ok(collection) => {
@@ -328,65 +462,65 @@ impl App {
         }
     }
 
-    fn on_preview_cover(&mut self, key: String, img: DynamicImage) {
-        if self.data.preview.as_ref().is_some_and(|p| p.key == key) {
-            self.view.preview_cover = Some(self.picker.new_resize_protocol(img.clone()));
-        }
-        self.preview_cache.retain(|(cached, _)| *cached != key);
-        if self.preview_cache.len() >= PREVIEW_CACHE {
-            drop(self.preview_cache.remove(0));
-        }
-        self.preview_cache.push((key, img));
+    fn on_preview_cover(&mut self, key: String, result: Result<DynamicImage>) {
+        self.covers.finish(key, result.ok(), Instant::now());
     }
 
-    fn on_recommended(&mut self, result: Result<(String, Vec<Track>), String>) {
-        let recommended = &mut self.data.recommended;
-        recommended.loading = false;
-        match result {
+    fn on_home(&mut self, load: HomeLoad) {
+        self.data.home.loading = false;
+        match load.listen_again {
+            Ok(tracks) => self.data.home.listen_again = tracks,
+            Err(error) => self.toast(ToastLevel::Error, format!("Listen again failed: {error}")),
+        }
+        match load.for_you {
             Ok((label, tracks)) => {
-                self.view
-                    .recommended_list
-                    .select((!tracks.is_empty()).then_some(0));
-                (recommended.label, recommended.tracks) = (label, tracks);
+                (self.data.home.for_you_label, self.data.home.for_you) = (label, tracks);
             }
             Err(error) => self.toast(
                 ToastLevel::Error,
                 format!("Recommendations failed: {error}"),
             ),
         }
+        let first = (!self.data.home.tracks().is_empty()).then_some(0);
+        self.view.home_list.select(first);
     }
 
-    fn on_radio(&mut self, seed: Track, mode: RadioMode, tracks: Result<Vec<Track>, String>) {
+    fn on_radio(&mut self, seed_id: &str, mode: RadioMode, tracks: Result<Vec<Track>>) {
+        let still_wanted = match mode {
+            RadioMode::Mix => self
+                .data
+                .queue
+                .mix
+                .as_ref()
+                .is_some_and(|mix| mix.seed_id == seed_id),
+            RadioMode::Autoplay => true,
+        };
+        if !still_wanted {
+            return;
+        }
         let tracks = match tracks {
             Ok(tracks) => tracks,
             Err(error) => {
-                self.toast(ToastLevel::Error, format!("Radio failed: {error}"));
-                if mode == RadioMode::Append {
+                self.toast(ToastLevel::Error, format!("Mix failed: {error}"));
+                if mode == RadioMode::Autoplay {
                     self.stop();
                 }
                 return;
             }
         };
         let queue = &mut self.data.queue;
-        let start = if mode == RadioMode::Replace {
-            queue.tracks = vec![seed];
-            0
-        } else {
-            queue.tracks.len()
-        };
+        let start = queue.tracks.len();
         for track in tracks {
             if !queue.tracks.iter().any(|queued| queued.id == track.id) {
                 queue.tracks.push(track);
             }
         }
-        if mode == RadioMode::Replace {
-            queue.current = None;
-            queue.reset_history();
-        }
-        if start < queue.tracks.len() {
-            self.play_index(start);
-        } else {
-            self.stop();
+        if mode == RadioMode::Autoplay {
+            if start < queue.tracks.len() {
+                self.play_index(start);
+            } else {
+                self.stop();
+            }
         }
     }
 
@@ -413,26 +547,22 @@ impl App {
                 } else {
                     PlayStatus::Playing
                 };
-                self.prefetch_next();
             }
             PlayerEvent::Ended => self.advance(Advance::Auto),
             PlayerEvent::Failed(reason) => self.on_failed(&reason),
-            PlayerEvent::Died => {
+            PlayerEvent::Buffering => self.toast(ToastLevel::Info, "Buffering to seek…"),
+            PlayerEvent::SeekFailed(reason) => {
+                self.toast(ToastLevel::Error, format!("Seek failed: {reason}"));
+            }
+            PlayerEvent::Unavailable(reason) => {
                 self.player = None;
                 self.stop();
-                self.toast(ToastLevel::Error, "mpv exited");
+                self.toast(ToastLevel::Error, format!("Audio unavailable: {reason}"));
             }
         }
     }
 
     fn on_failed(&mut self, reason: &str) {
-        if let Some(id) = self.direct.take() {
-            self.streams.forget(&id);
-            if let Some(player) = &self.player {
-                player.load(&id, None);
-                return;
-            }
-        }
         let title = self
             .data
             .queue
@@ -456,21 +586,17 @@ impl App {
             search.query.clear();
             search.loading = false;
             self.search_seq += 1;
+            self.data.view = View::Home;
             return;
         }
         search.loading = true;
+        search.more = More::Exhausted;
+        self.search_pager = None;
         search.query.clone_from(&query);
         search.results = None;
         self.search_seq += 1;
         let (seq, kind, api) = (self.search_seq, search.kind, self.api.clone());
-        self.spawn(async move {
-            Msg::Search(
-                seq,
-                api.search(kind, &query)
-                    .await
-                    .map_err(|error| error.to_string()),
-            )
-        });
+        self.spawn(async move { Msg::Search(seq, api.search(kind, &query).await) });
     }
 
     fn open(&mut self, source: Source, id: String, title: String) {
@@ -491,22 +617,30 @@ impl App {
                 Source::Playlist => api.playlist(&id, authenticated).await,
                 Source::Artist => api.artist(&id).await,
             };
-            Msg::Browse(seq, result.map_err(|e| e.to_string()))
+            Msg::Browse(seq, result)
         });
     }
 
-    fn start_radio(&mut self, seed: Track, mode: RadioMode) {
-        if mode == RadioMode::Replace {
-            self.toast(
-                ToastLevel::Info,
-                format!("Starting radio from {}", seed.title),
-            );
-        } else {
+    pub fn start_mix(&mut self, seed: Track) {
+        let queue = &mut self.data.queue;
+        queue.mix = Some(Mix {
+            seed_id: seed.id.clone(),
+            title: seed.title.clone(),
+        });
+        queue.tracks = vec![seed.clone()];
+        queue.current = None;
+        queue.reset_history();
+        self.play_index(0);
+        self.fetch_radio(seed, RadioMode::Mix);
+    }
+
+    fn fetch_radio(&mut self, seed: Track, mode: RadioMode) {
+        if mode == RadioMode::Autoplay {
             self.data.playback.status = PlayStatus::Loading;
         }
         let api = self.api.clone();
         self.spawn(async move {
-            let tracks = api.radio(&seed.id).await.map_err(|e| e.to_string());
+            let tracks = api.radio(&seed.id).await;
             Msg::Radio { seed, mode, tracks }
         });
     }
@@ -516,12 +650,10 @@ impl App {
             return;
         };
         let Some(player) = &self.player else {
-            self.toast(ToastLevel::Error, "mpv is not running");
+            self.toast(ToastLevel::Error, "audio output is not available");
             return;
         };
-        let stream = self.streams.get(&track.id);
-        player.load(&track.id, stream.as_deref());
-        self.direct = stream.map(|_| track.id.clone());
+        player.load(&track.id);
         self.paused = false;
         self.data.queue.set_current(i);
         self.view.queue_list.select(Some(i));
@@ -533,89 +665,55 @@ impl App {
         self.load_extras(&track);
     }
 
-    fn prefetch(&mut self, id: &str) {
-        let Some(permits) = self.streams.begin(id) else {
-            return;
-        };
-        let id = id.to_owned();
-        self.spawn(async move {
-            let url = prefetch::resolve(&id, &permits).await.ok();
-            Msg::Stream(id, url)
-        });
-    }
-
-    fn prefetch_next(&mut self) {
-        let next = self
+    fn update_covers(&mut self) {
+        let now = Instant::now();
+        let (rows, selected) = self.window();
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by_key(|row| row.abs_diff(selected.unwrap_or(0)));
+        for row in order.iter().filter_map(|row| rows.get(*row)) {
+            if !self.covers.touch(&row.key, now)
+                && self.covers.can_start()
+                && let Some(url) = row.cover_url.clone()
+            {
+                self.covers.begin(&row.key);
+                let (http, key) = (self.http.clone(), row.key.clone());
+                self.spawn(async move {
+                    let result = art::fetch(&http, &url, art::THUMB_SIDE).await;
+                    Msg::PreviewCover(key, result)
+                });
+            }
+        }
+        self.covers.evict(now);
+        let playing = self
             .data
             .queue
-            .peek_next()
-            .and_then(|i| self.data.queue.tracks.get(i))
-            .map(|t| t.id.clone());
-        if let Some(id) = next {
-            self.prefetch(&id);
-        }
+            .current_track()
+            .map(|track| track.id.clone());
+        let hovered = selected
+            .and_then(|row| rows.get(row))
+            .filter(|row| Some(&row.key) != playing.as_ref());
+        self.show_preview(hovered);
     }
 
-    fn prefetch_hovered(&mut self) {
-        let id = self.selected_track().map(|t| t.id);
-        match (id, &self.hover) {
-            (Some(id), Some((hovered, since))) if *hovered == id => {
-                if since.elapsed() >= HOVER_DELAY {
-                    self.prefetch(&id);
-                }
-            }
-            (Some(id), _) => self.hover = Some((id, Instant::now())),
-            (None, _) => self.hover = None,
-        }
-    }
-
-    fn update_preview(&mut self) {
-        let playing = self.data.queue.current_track().map(|t| t.id.clone());
-        let Some(item) = self.hovered().filter(|h| Some(&h.key) != playing.as_ref()) else {
+    fn show_preview(&mut self, hovered: Option<&Hovered>) {
+        let Some(item) = hovered else {
             self.data.preview = None;
             self.view.preview_cover = None;
-            self.preview_hover = None;
             return;
         };
-        if self
-            .data
-            .preview
-            .as_ref()
-            .is_some_and(|p| p.key == item.key)
-        {
-            return;
-        }
-        match &self.preview_hover {
-            Some((key, since)) if *key == item.key => {
-                if since.elapsed() < HOVER_DELAY {
-                    return;
-                }
-            }
-            _ => {
-                self.preview_hover = Some((item.key, Instant::now()));
-                return;
-            }
-        }
-        let cached = self
-            .preview_cache
-            .iter()
-            .find(|(key, _)| *key == item.key)
-            .map(|(_, img)| self.picker.new_resize_protocol(img.clone()));
-        if cached.is_none()
-            && let Some(url) = item.cover_url
-        {
-            let (http, key) = (self.http.clone(), item.key.clone());
-            self.spawn(async move {
-                let result = art::fetch(&http, &url).await.map_err(|e| e.to_string());
-                Msg::PreviewCover(key, result)
+        if self.data.preview.as_ref().is_none_or(|p| p.key != item.key) {
+            self.data.preview = Some(Preview {
+                key: item.key.clone(),
+                title: item.title.clone(),
+                subtitle: item.subtitle.clone(),
             });
+            self.view.preview_cover = None;
         }
-        self.data.preview = Some(Preview {
-            key: item.key,
-            title: item.title,
-            subtitle: item.subtitle,
-        });
-        self.view.preview_cover = cached;
+        if self.view.preview_cover.is_none()
+            && let Some(image) = self.covers.image(&item.key)
+        {
+            self.view.preview_cover = Some(self.picker.new_resize_protocol(image.clone()));
+        }
     }
 
     fn load_extras(&mut self, track: &Track) {
@@ -628,14 +726,14 @@ impl App {
             };
             let (api, id) = (self.api.clone(), track.id.clone());
             self.spawn(async move {
-                let result = api.lyrics(&id).await.map_err(|e| e.to_string());
+                let result = api.lyrics(&id).await;
                 Msg::Lyrics(id, result)
             });
         }
         if let Some(url) = track.cover_url.clone() {
             let (http, id) = (self.http.clone(), track.id.clone());
             self.spawn(async move {
-                let result = art::fetch(&http, &url).await.map_err(|e| e.to_string());
+                let result = art::fetch(&http, &url, art::COVER_SIDE).await;
                 Msg::Cover(id, result)
             });
         }
@@ -651,7 +749,7 @@ impl App {
             .then(|| self.data.queue.current_track().cloned())
             .flatten()
         {
-            self.start_radio(seed, RadioMode::Append);
+            self.fetch_radio(seed, RadioMode::Autoplay);
         } else {
             self.stop();
         }
@@ -696,11 +794,11 @@ impl App {
     fn on_session(&mut self, ok: bool) {
         if !ok {
             self.expire();
-            self.load_recommended();
+            self.load_home();
             return;
         }
         self.data.auth = AuthStatus::LoggedIn;
-        self.load_recommended();
+        self.load_home();
         if self.data.view == View::Library {
             self.load_library();
         }
@@ -714,24 +812,24 @@ impl App {
         );
     }
 
-    fn login(&self, browser: String) {
+    fn login(&self, source: CookieSource) {
         let api = self.api.clone();
         self.spawn(async move {
             let result = async {
-                let netscape = auth::extract(&browser).await?;
+                let netscape = auth::extract(source).await?;
                 auth::login(&api, &netscape).await
             }
             .await;
-            Msg::Login(result.map_err(|e| e.to_string()))
+            Msg::Login(result)
         });
     }
 
-    fn on_login(&mut self, result: Result<(), String>) {
+    fn on_login(&mut self, result: Result<()>) {
         match result {
             Ok(()) => {
                 self.data.account = None;
                 self.data.auth = AuthStatus::LoggedIn;
-                self.load_recommended();
+                self.load_home();
                 self.toast(ToastLevel::Info, "Signed in");
                 self.data.library.items = None;
                 if self.data.view == View::Library {
@@ -749,59 +847,78 @@ impl App {
 
     fn logout(&mut self) {
         let api = self.api.clone();
-        drop(tokio::spawn(async move { api.deauthenticate().await }));
-        auth::forget();
+        self.spawn(async move { Msg::SignedOut(api.deauthenticate().await) });
+        let forgotten = auth::forget();
         self.data.account = None;
         self.data.auth = AuthStatus::LoggedOut;
-        self.load_recommended();
+        self.load_home();
         self.data.library = crate::state::LibraryState::default();
         self.view.library_list = ListState::default();
-        self.toast(ToastLevel::Info, "Signed out");
+        match forgotten {
+            Ok(()) => self.toast(ToastLevel::Info, "Signed out"),
+            Err(error) => self.toast(
+                ToastLevel::Error,
+                format!("Signed out, but the saved cookies could not be deleted: {error}"),
+            ),
+        }
     }
 
-    fn load_recommended(&mut self) {
-        self.data.recommended.loading = true;
+    fn load_home(&mut self) {
+        self.data.home.loading = true;
         let (api, personal) = (self.api.clone(), self.data.auth == AuthStatus::LoggedIn);
         self.spawn(async move {
-            let result = api.recommended(personal).await;
-            Msg::Recommended(
-                result
-                    .map(|(label, tracks)| (label.to_owned(), tracks))
-                    .map_err(|e| e.to_string()),
-            )
+            let (listen_again, for_you) = tokio::join!(
+                async {
+                    if personal {
+                        api.listen_again().await
+                    } else {
+                        Ok(Vec::new())
+                    }
+                },
+                api.recommended(personal)
+            );
+            Msg::Home(HomeLoad {
+                listen_again,
+                for_you: for_you.map(|(label, tracks)| (label.to_owned(), tracks)),
+            })
         });
     }
 
     fn load_library(&mut self) {
         let library = &mut self.data.library;
         library.items = None;
+        library.more = More::Exhausted;
+        self.library_pager = None;
+        self.library_seq += 1;
         self.view.library_list.select(None);
         if self.data.auth != AuthStatus::LoggedIn {
             library.loading = false;
             return;
         }
         library.loading = true;
-        let (api, section) = (self.api.clone(), library.section);
+        let (api, section, seq) = (self.api.clone(), library.section, self.library_seq);
         self.spawn(async move {
             let result = api.library(section).await;
             let expired = result.as_ref().err().is_some_and(api::is_auth_error);
             Msg::Library {
                 section,
-                result: result.map_err(|error| error.to_string()),
+                seq,
+                result,
                 expired,
             }
         });
     }
 
-    fn on_library(&mut self, result: Result<SearchResults, String>, expired: bool) {
-        let library = &mut self.data.library;
-        library.loading = false;
+    fn on_library(&mut self, result: Result<Page>, expired: bool) {
+        self.data.library.loading = false;
         match result {
-            Ok(items) => {
+            Ok(page) => {
                 self.view
                     .library_list
-                    .select((!items.is_empty()).then_some(0));
-                library.items = Some(items);
+                    .select((!page.results.is_empty()).then_some(0));
+                self.data.library.more = Self::more_state(page.pager.is_some());
+                self.library_pager = page.pager;
+                self.data.library.items = Some(page.results);
             }
             Err(_) if expired => self.expire(),
             Err(error) => self.toast(ToastLevel::Error, format!("Library failed: {error}")),

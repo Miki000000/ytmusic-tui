@@ -1,9 +1,24 @@
+use std::path::PathBuf;
 use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keyring {
+    pub wallet_folder: &'static str,
+    pub entry: &'static str,
+    pub application: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CookieStore {
+    Firefox { profile: PathBuf },
+    Chromium { db: PathBuf, keyring: Keyring },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CookieSource {
     pub label: String,
-    pub arg: String,
+    pub browser: String,
+    pub store: CookieStore,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +107,34 @@ impl SearchResults {
 
     pub const fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub fn extend(&mut self, more: Self) {
+        match (self, more) {
+            (Self::Songs(items), Self::Songs(extra)) => items.extend(extra),
+            (Self::Albums(items), Self::Albums(extra)) => items.extend(extra),
+            (Self::Artists(items), Self::Artists(extra)) => items.extend(extra),
+            (Self::Playlists(items), Self::Playlists(extra)) => items.extend(extra),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HomeSection {
+    #[default]
+    ListenAgain,
+    ForYou,
+}
+
+impl HomeSection {
+    pub const ALL: [Self; 2] = [Self::ListenAgain, Self::ForYou];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ListenAgain => "Listen again",
+            Self::ForYou => "For you",
+        }
     }
 }
 

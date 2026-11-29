@@ -87,10 +87,11 @@ fn header_bar(frame: &mut Frame<'_>, area: Rect, data: &Data) {
     spans.push(Span::raw("   "));
     let browse = [(View::Browse, "Browse", "")];
     let tabs = [
-        (View::Search, "Search", "1"),
-        (View::Queue, "Queue", "2"),
-        (View::Lyrics, "Lyrics", "3"),
-        (View::Library, "Library", "4"),
+        (View::Home, "Home", "1"),
+        (View::Search, "Search", "2"),
+        (View::Queue, "Queue", "3"),
+        (View::Lyrics, "Lyrics", "4"),
+        (View::Library, "Library", "5"),
     ];
     let shown = tabs
         .iter()
@@ -175,7 +176,7 @@ const HELP_LEFT: &[Group] = &[
         "Global",
         &[
             ("/", "focus search box"),
-            ("1 2 3 4", "switch view"),
+            ("1 2 3 4 5", "switch view"),
             ("L", "Google account"),
             ("?  q", "help · quit (Ctrl-C)"),
         ],
@@ -188,7 +189,7 @@ const HELP_LEFT: &[Group] = &[
             ("←  →", "seek ∓5s"),
             ("+  -", "volume"),
             ("s r o", "shuffle/repeat/autoplay"),
-            ("R", "radio from selection"),
+            ("R", "create mix from selection"),
         ],
     ),
     (
@@ -196,7 +197,7 @@ const HELP_LEFT: &[Group] = &[
         &[
             ("j k ↑ ↓", "move"),
             ("g  G", "top / bottom"),
-            ("Enter", "play / open"),
+            ("Enter", "play + mix (Search/Home) · open"),
             ("a", "add to queue"),
             ("Esc ⌫", "back"),
         ],
@@ -212,13 +213,13 @@ const HELP_RIGHT: &[Group] = &[
             ("Esc", "leave box · clear results"),
             ("← → Home", "cursor  (End too)"),
             ("Del ⌫", "erase"),
-            ("", "no query shows quick picks"),
+            ("", "no query shows the empty state"),
         ],
     ),
     (
         "Per view",
         &[
-            ("Tab ⇧Tab", "Library: cycle section"),
+            ("Tab ⇧Tab", "Home/Library: cycle section"),
             ("A", "Browse: add all"),
             ("d", "Queue: remove"),
             ("J  K", "Queue: move down / up"),

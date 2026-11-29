@@ -1,4 +1,4 @@
-//! Terminal client for `YouTube` Music; mpv handles playback so the UI never blocks on audio.
+//! Terminal client for `YouTube` Music; audio plays on its own thread so the UI never blocks on it.
 
 mod api;
 mod app;
@@ -10,6 +10,7 @@ mod player;
 mod state;
 mod ui;
 mod visualizer;
+mod ytdlp;
 
 #[tokio::main]
 async fn main() -> color_eyre::Result<()> {
@@ -18,5 +19,6 @@ async fn main() -> color_eyre::Result<()> {
     if auth::cli(&args).await? {
         return Ok(());
     }
-    app::run().await
+    let ytdlp = ytdlp::ensure().await?;
+    app::run(ytdlp).await
 }
