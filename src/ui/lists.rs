@@ -11,9 +11,7 @@ use super::theme::{
     self, BASE, EQ, GREEN, MAUVE, OVERLAY, PEACH, SUBTEXT, SURFACE, TEXT, bold, dim, fg,
 };
 use super::{Border, Icon, empty_state, pane};
-use crate::model::{
-    Album, Artist, HomeSection, LibrarySection, Playlist, SearchKind, SearchResults, Track,
-};
+use crate::model::{Album, Artist, LibrarySection, Playlist, SearchKind, SearchResults, Track};
 use crate::state::{AuthStatus, Data, More, View, ViewState};
 
 const PROMPT_WIDTH: u16 = 3;
@@ -27,7 +25,7 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, data: &Data, view: &mut ViewState
         View::Queue => queue(frame, area, data, view),
         View::Lyrics => lyrics(frame, area, data, view),
         View::Library => library(frame, area, data, view),
-        View::Home => home(frame, area, data, view),
+        View::Home => super::home::draw(frame, area, data, view),
     }
 }
 
@@ -85,7 +83,7 @@ fn search_box(frame: &mut Frame<'_>, area: Rect, data: &Data) {
     }
 }
 
-fn tabs(
+pub fn tabs(
     frame: &mut Frame<'_>,
     area: Rect,
     labels: impl Iterator<Item = &'static str>,
@@ -104,85 +102,6 @@ fn tabs(
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
     let hint = Line::styled("⇥ switch ", dim()).right_aligned();
     frame.render_widget(Paragraph::new(hint), area);
-}
-
-fn home(frame: &mut Frame<'_>, area: Rect, data: &Data, view: &mut ViewState) {
-    let home = &data.home;
-    let for_you_label = if home.for_you_label.is_empty() {
-        HomeSection::ForYou.label()
-    } else {
-        home.for_you_label.as_str()
-    };
-    let (title, tracks) = match home.section {
-        HomeSection::ListenAgain => ("↺ Listen again".to_owned(), &home.listen_again),
-        HomeSection::ForYou => (format!("✦ {for_you_label}"), &home.for_you),
-    };
-    let active = HomeSection::ALL
-        .iter()
-        .position(|section| *section == home.section)
-        .unwrap_or(0);
-    let sub = if tracks.is_empty() {
-        String::new()
-    } else {
-        format!("{} songs", tracks.len())
-    };
-    let block = pane(&title, &sub, Border::Bright);
-    let content = block.inner(area);
-    frame.render_widget(block, area);
-    let [tabs_area, inner] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(content);
-    let inner = inner.inner(Margin::new(1, 0));
-    tabs(
-        frame,
-        tabs_area,
-        HomeSection::ALL.into_iter().map(HomeSection::label),
-        active,
-    );
-    if tracks.is_empty() {
-        let (text, icon) = home_message(data.auth, home.section, home.loading);
-        empty_state(frame, inner, data.tick, text, icon);
-        return;
-    }
-    let playing = data.queue.current_track().map(|track| track.id.as_str());
-    let current = |_: usize, track: &Track| playing == Some(track.id.as_str());
-    let marks = Marks {
-        tick: data.tick,
-        current: &current,
-    };
-    track_table(frame, inner, &mut view.home_list, tracks, &marks);
-}
-
-const fn home_message(
-    auth: AuthStatus,
-    section: HomeSection,
-    loading: bool,
-) -> ((&'static str, &'static str), Icon) {
-    match (section, auth) {
-        (HomeSection::ListenAgain, AuthStatus::LoggedOut) => (
-            (
-                "Sign in to see what you listen to",
-                "Press L to import your browser's YouTube Music session",
-            ),
-            Icon::Lock,
-        ),
-        (HomeSection::ListenAgain, AuthStatus::Expired) => (
-            ("Your session expired", "Press L to sign in again"),
-            Icon::Lock,
-        ),
-        (HomeSection::ListenAgain, AuthStatus::Checking) => {
-            (("Checking your account…", ""), Icon::Spinner)
-        }
-        (HomeSection::ForYou, _) | (HomeSection::ListenAgain, AuthStatus::LoggedIn) => {
-            if loading {
-                (("Finding songs for you…", ""), Icon::Spinner)
-            } else {
-                (
-                    ("Nothing here yet", "Press Tab to switch section"),
-                    Icon::Notes,
-                )
-            }
-        }
-    }
 }
 
 fn results_pane(frame: &mut Frame<'_>, area: Rect, data: &Data, view: &mut ViewState) {
@@ -235,11 +154,24 @@ struct TableEnv<'a> {
     more: More,
 }
 
-fn count_label(count: usize, more: More) -> String {
+pub fn count_label(count: usize, more: More) -> String {
     match more {
         More::Exhausted => count.to_string(),
         More::Available | More::Loading => format!("{count}+"),
     }
+}
+
+pub fn reserve_footer(frame: &mut Frame<'_>, area: Rect, tick: u64, more: More) -> Rect {
+    if more != More::Loading {
+        return area;
+    }
+    let [table, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    let label = format!("{} Loading more…", theme::spinner(tick));
+    frame.render_widget(
+        Paragraph::new(Line::styled(label, fg(PEACH))).centered(),
+        footer,
+    );
+    table
 }
 
 fn results_table(
@@ -249,18 +181,7 @@ fn results_table(
     results: &SearchResults,
     env: &TableEnv<'_>,
 ) {
-    let area = if env.more == More::Loading {
-        let [table, footer] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
-        let label = format!("{} Loading more…", theme::spinner(env.tick));
-        frame.render_widget(
-            Paragraph::new(Line::styled(label, fg(PEACH))).centered(),
-            footer,
-        );
-        table
-    } else {
-        area
-    };
+    let area = reserve_footer(frame, area, env.tick, env.more);
     match results {
         SearchResults::Songs(songs) => {
             let current = |_: usize, track: &Track| env.playing == Some(track.id.as_str());
@@ -498,12 +419,12 @@ fn draw_table(
     }
 }
 
-struct Marks<'a> {
-    tick: u64,
-    current: &'a dyn Fn(usize, &Track) -> bool,
+pub struct Marks<'a> {
+    pub tick: u64,
+    pub current: &'a dyn Fn(usize, &Track) -> bool,
 }
 
-fn track_table(
+pub fn track_table(
     frame: &mut Frame<'_>,
     area: Rect,
     list: &mut ListState,

@@ -1,4 +1,5 @@
 mod account;
+mod home;
 mod lists;
 mod player;
 mod theme;
@@ -220,6 +221,7 @@ const HELP_RIGHT: &[Group] = &[
         "Per view",
         &[
             ("Tab ⇧Tab", "Home/Library: cycle section"),
+            ("Enter Esc", "Playlists: open / close"),
             ("A", "Browse: add all"),
             ("d", "Queue: remove"),
             ("J  K", "Queue: move down / up"),

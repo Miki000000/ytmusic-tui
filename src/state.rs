@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 use ratatui::widgets::ListState;
 use ratatui_image::protocol::StatefulProtocol;
 
-use crate::model::{CookieSource, HomeSection, LibrarySection, SearchKind, SearchResults, Track};
+use crate::model::{
+    CookieSource, HomeSection, LibrarySection, Playlist, SearchKind, SearchResults, Track,
+};
 
 const DEFAULT_VOLUME: u8 = 80;
 const RNG_SEED_MASK: u64 = 0x9E37_79B9_0000_0001;
@@ -42,12 +44,30 @@ pub struct SearchState {
     pub more: More,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PlaylistsFocus {
+    #[default]
+    List,
+    Tracks,
+}
+
+#[derive(Debug)]
+pub struct OpenPlaylist {
+    pub title: String,
+    pub tracks: Vec<Track>,
+    pub more: More,
+    pub loading: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Home {
     pub section: HomeSection,
     pub listen_again: Vec<Track>,
     pub for_you: Vec<Track>,
     pub for_you_label: String,
+    pub playlists: Vec<Playlist>,
+    pub open: Option<OpenPlaylist>,
+    pub focus: PlaylistsFocus,
     pub loading: bool,
 }
 
@@ -56,6 +76,7 @@ impl Home {
         match self.section {
             HomeSection::ListenAgain => &self.listen_again,
             HomeSection::ForYou => &self.for_you,
+            HomeSection::Playlists => self.open.as_ref().map_or(&[], |open| &open.tracks),
         }
     }
 }
@@ -308,6 +329,8 @@ pub struct Preview {
 pub struct ViewState {
     pub search_list: ListState,
     pub home_list: ListState,
+    pub home_playlists_list: ListState,
+    pub home_tracks_list: ListState,
     pub browse_list: ListState,
     pub library_list: ListState,
     pub queue_list: ListState,

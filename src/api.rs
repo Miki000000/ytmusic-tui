@@ -1,5 +1,6 @@
 use color_eyre::Result;
 use rustypipe::client::ClientType;
+use rustypipe::error::{Error, ExtractionError};
 use rustypipe::model::paginator::Paginator;
 use rustypipe::model::{
     AlbumItem, ArtistId, ArtistItem, HistoryItem, MusicPlaylistItem, TrackItem,
@@ -11,6 +12,7 @@ use std::time::Duration;
 use crate::model::LibrarySection;
 use crate::model::{Album, Artist, Collection, Playlist, SearchKind, SearchResults, Track};
 
+const LIKED_MUSIC_ID: &str = "LM";
 const HTTP_UNAUTHORIZED: u16 = 401;
 const HTTP_FORBIDDEN: u16 = 403;
 const HOME_BROWSE_ID: &str = "FEmusic_home";
@@ -190,7 +192,6 @@ fn songs_page(page: Paginator<TrackItem>) -> Page {
 }
 
 pub fn is_auth_error(error: &color_eyre::Report) -> bool {
-    use rustypipe::error::Error;
     matches!(
         error.downcast_ref::<Error>(),
         Some(Error::Auth(_) | Error::HttpStatus(HTTP_UNAUTHORIZED | HTTP_FORBIDDEN, _))
@@ -320,7 +321,11 @@ impl Api {
         let Some(id) = query.music_details(track_id).await?.lyrics_id else {
             return Ok(None);
         };
-        Ok(Some(query.music_lyrics(id).await?.body))
+        match query.music_lyrics(id).await {
+            Ok(lyrics) => Ok(Some(lyrics.body)),
+            Err(Error::Extraction(ExtractionError::NotFound { .. })) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn browse_raw(&self, browse_id: &str) -> Result<Value> {
@@ -373,6 +378,46 @@ impl Api {
 
     pub async fn deauthenticate(&self) -> Result<()> {
         Ok(self.rp.user_auth_remove_cookie().await?)
+    }
+
+    pub async fn saved_playlists(&self) -> Result<Vec<Playlist>> {
+        let mut page = self.library(LibrarySection::Playlists).await?;
+        let mut playlists = Vec::new();
+        loop {
+            if let SearchResults::Playlists(items) = page.results {
+                playlists.extend(items);
+            }
+            let Some(pager) = page.pager else {
+                break;
+            };
+            let Some(next) = self.more(pager).await? else {
+                break;
+            };
+            page = next;
+        }
+        let liked = playlists
+            .iter()
+            .position(|item| item.id == LIKED_MUSIC_ID)
+            .map_or_else(
+                || Playlist {
+                    id: LIKED_MUSIC_ID.to_owned(),
+                    title: "Liked Music".to_owned(),
+                    owner: None,
+                    track_count: None,
+                    cover_url: None,
+                },
+                |at| playlists.remove(at),
+            );
+        playlists.insert(0, liked);
+        Ok(playlists)
+    }
+
+    pub async fn open_playlist(&self, id: &str) -> Result<Page> {
+        if id == LIKED_MUSIC_ID {
+            return self.library(LibrarySection::Liked).await;
+        }
+        let playlist_page = self.rp.query().authenticated().music_playlist(id).await?;
+        Ok(songs_page(playlist_page.tracks))
     }
 
     pub async fn library(&self, section: LibrarySection) -> Result<Page> {

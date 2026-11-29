@@ -78,6 +78,10 @@ Login reads cookies natively (no yt-dlp). Everything we touch is in one file, [`
 - **Never touched:** other sites' cookies, passwords, history, bookmarks.
 - **How:** Firefox family (Firefox, Zen, LibreWolf, Floorp, Waterfox) is read from a private copy of `cookies.sqlite` in a 0700 temp dir that is deleted afterwards. Chromium family (Chromium, Chrome, Brave, Edge, Vivaldi, Opera) decrypts the values with the browser's own storage key; for newer profiles that key sits in your keyring (KWallet or Secret Service), so expect a one-time keyring permission prompt.
 
+## Troubleshooting
+
+The UI only shows short messages. The full error behind each one is appended to `~/.local/state/ytmusic-tui/ytmusic-tui.log` (mode 0600, truncated once it passes 1 MB), so attach that file when reporting a problem.
+
 ## Architecture
 
 | Module | Role |

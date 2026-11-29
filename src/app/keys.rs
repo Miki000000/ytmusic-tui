@@ -1,14 +1,38 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
 
-use super::{App, Direction, Edge, Hovered, ResultsFrom, Source};
+use super::{App, Direction, Edge, Hovered, Msg, ResultsFrom, Source};
 use crate::model::{HomeSection, LibrarySection, SearchKind, SearchResults, Track};
-use crate::state::{AccountPopup, Advance, AuthStatus, Repeat, ToastLevel, View};
+use crate::state::{
+    AccountPopup, Advance, AuthStatus, Data, More, OpenPlaylist, PlaylistsFocus, Repeat,
+    ToastLevel, View, ViewState,
+};
 
 const SEEK_SECS: i32 = 5;
 const VOLUME_STEP: u8 = 5;
 const VOLUME_MAX: u8 = 100;
 const PREFETCH_RADIUS: usize = 10;
+
+fn home_list<'a>(data: &Data, view: &'a mut ViewState) -> (&'a mut ListState, usize) {
+    match (data.home.section, data.home.focus) {
+        (HomeSection::Playlists, PlaylistsFocus::List) => {
+            (&mut view.home_playlists_list, data.home.playlists.len())
+        }
+        (HomeSection::Playlists, PlaylistsFocus::Tracks) => {
+            (&mut view.home_tracks_list, data.home.tracks().len())
+        }
+        (HomeSection::ListenAgain | HomeSection::ForYou, _) => {
+            (&mut view.home_list, data.home.tracks().len())
+        }
+    }
+}
+
+const fn home_track_index(data: &Data, view: &ViewState) -> Option<usize> {
+    match data.home.section {
+        HomeSection::Playlists => view.home_tracks_list.selected(),
+        HomeSection::ListenAgain | HomeSection::ForYou => view.home_list.selected(),
+    }
+}
 
 const fn cycled(index: usize, len: usize, direction: Direction) -> usize {
     match direction {
@@ -160,6 +184,7 @@ impl App {
             KeyCode::Up => self.move_selection(Direction::Backward),
             KeyCode::Enter => self.activate(),
             KeyCode::Esc | KeyCode::Backspace => self.back(),
+            KeyCode::Left if self.playlist_tracks_focused() => self.close_playlist(),
             KeyCode::Left => self.seek(-SEEK_SECS),
             KeyCode::Right => self.seek(SEEK_SECS),
             KeyCode::Home
@@ -216,6 +241,10 @@ impl App {
     }
 
     fn back(&mut self) {
+        if self.playlist_tracks_focused() {
+            self.close_playlist();
+            return;
+        }
         let data = &mut self.data;
         if data.view == View::Browse {
             data.view = self.origin;
@@ -292,7 +321,10 @@ impl App {
     fn move_selection(&mut self, direction: Direction) {
         let (data, view) = (&self.data, &mut self.view);
         match data.view {
-            View::Home => step(&mut view.home_list, data.home.tracks().len(), direction),
+            View::Home => {
+                let (list, len) = home_list(data, view);
+                step(list, len, direction);
+            }
             View::Search => step(
                 &mut view.search_list,
                 data.search.results.as_ref().map_or(0, SearchResults::len),
@@ -317,7 +349,7 @@ impl App {
     fn jump(&mut self, edge: Edge) {
         let (data, view) = (&self.data, &mut self.view);
         let (list, len) = match data.view {
-            View::Home => (&mut view.home_list, data.home.tracks().len()),
+            View::Home => home_list(data, view),
             View::Search => (
                 &mut view.search_list,
                 data.search.results.as_ref().map_or(0, SearchResults::len),
@@ -339,7 +371,11 @@ impl App {
     pub(super) fn selected_track(&self) -> Option<Track> {
         let (data, view) = (&self.data, &self.view);
         match data.view {
-            View::Home => data.home.tracks().get(view.home_list.selected()?).cloned(),
+            View::Home => data
+                .home
+                .tracks()
+                .get(home_track_index(data, view)?)
+                .cloned(),
             View::Search => match (&data.search.results, view.search_list.selected()) {
                 (Some(SearchResults::Songs(songs)), Some(i)) => songs.get(i).cloned(),
                 _ => None,
@@ -361,7 +397,12 @@ impl App {
     pub(super) fn window(&self) -> (Vec<Hovered>, Option<usize>) {
         let (data, view) = (&self.data, &self.view);
         match data.view {
-            View::Home => around(data.home.tracks(), view.home_list.selected()),
+            View::Home => match (data.home.section, data.home.focus) {
+                (HomeSection::Playlists, PlaylistsFocus::List) => {
+                    around(&data.home.playlists, view.home_playlists_list.selected())
+                }
+                _ => around(data.home.tracks(), home_track_index(data, view)),
+            },
             View::Browse => around(&data.browse.tracks, view.browse_list.selected()),
             View::Queue => around(&data.queue.tracks, view.queue_list.selected()),
             View::Search => {
@@ -374,16 +415,62 @@ impl App {
         }
     }
 
+    fn activate_home(&mut self) {
+        let home = &self.data.home;
+        if home.section == HomeSection::Playlists && home.focus == PlaylistsFocus::List {
+            self.open_selected_playlist();
+            return;
+        }
+        let Some(i) = home_track_index(&self.data, &self.view) else {
+            return;
+        };
+        if home.section == HomeSection::Playlists {
+            self.play_song(home.tracks().to_vec(), i);
+        } else if let Some(seed) = home.tracks().get(i).cloned() {
+            self.start_mix(seed);
+        }
+    }
+
+    fn open_selected_playlist(&mut self) {
+        let Some(playlist) = self
+            .view
+            .home_playlists_list
+            .selected()
+            .and_then(|i| self.data.home.playlists.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        self.playlist_seq += 1;
+        self.playlist_pager = None;
+        self.data.home.open = Some(OpenPlaylist {
+            title: playlist.title,
+            tracks: Vec::new(),
+            more: More::Exhausted,
+            loading: true,
+        });
+        self.data.home.focus = PlaylistsFocus::Tracks;
+        self.view.home_tracks_list = ListState::default();
+        let (api, seq) = (self.api.clone(), self.playlist_seq);
+        self.spawn(async move { Msg::Playlist(seq, api.open_playlist(&playlist.id).await) });
+    }
+
+    pub(super) fn close_playlist(&mut self) {
+        self.playlist_seq += 1;
+        self.playlist_pager = None;
+        self.data.home.open = None;
+        self.data.home.focus = PlaylistsFocus::List;
+    }
+
+    fn playlist_tracks_focused(&self) -> bool {
+        self.data.view == View::Home
+            && self.data.home.section == HomeSection::Playlists
+            && self.data.home.focus == PlaylistsFocus::Tracks
+    }
+
     fn activate(&mut self) {
         match self.data.view {
-            View::Home => {
-                let Some(i) = self.view.home_list.selected() else {
-                    return;
-                };
-                if let Some(seed) = self.data.home.tracks().get(i).cloned() {
-                    self.start_mix(seed);
-                }
-            }
+            View::Home => self.activate_home(),
             View::Search => self.activate_result(ResultsFrom::Search),
             View::Library => self.activate_result(ResultsFrom::Library),
             View::Browse => {
@@ -461,10 +548,19 @@ impl App {
         if let Some(section) = all.get(cycled(current, all.len(), direction)) {
             self.data.home.section = *section;
         }
+        self.close_playlist();
         self.view.home_list = ListState::default();
-        self.view
-            .home_list
-            .select((!self.data.home.tracks().is_empty()).then_some(0));
+        if self.data.home.section == HomeSection::Playlists {
+            if self.view.home_playlists_list.selected().is_none() {
+                self.view
+                    .home_playlists_list
+                    .select((!self.data.home.playlists.is_empty()).then_some(0));
+            }
+        } else {
+            self.view
+                .home_list
+                .select((!self.data.home.tracks().is_empty()).then_some(0));
+        }
     }
 
     fn cycle_section(&mut self, direction: Direction) {

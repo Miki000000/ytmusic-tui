@@ -1,5 +1,9 @@
 mod covers;
 mod keys;
+mod report;
+
+use report::log;
+
 mod prefetch;
 
 use std::path::PathBuf;
@@ -19,11 +23,13 @@ use tokio::time::{MissedTickBehavior, interval};
 use crate::api::{self, Api, Page, Pager};
 use crate::auth;
 use crate::model::{
-    Album, Artist, Collection, CookieSource, LibrarySection, Playlist, SearchResults, Track,
+    Album, Artist, Collection, CookieSource, HomeSection, LibrarySection, Playlist, SearchResults,
+    Track,
 };
 use crate::player::{Player, PlayerEvent};
 use crate::state::{
-    Advance, AuthStatus, Data, Mix, More, PlayStatus, Preview, Toast, ToastLevel, View, ViewState,
+    Advance, AuthStatus, Data, Mix, More, PlayStatus, PlaylistsFocus, Preview, Toast, ToastLevel,
+    View, ViewState,
 };
 use crate::visualizer::Visualizer;
 use crate::{art, ui};
@@ -49,6 +55,7 @@ enum Msg {
     Login(Result<()>),
     SignedOut(Result<()>),
     Refreshed(Result<()>),
+    Playlist(u64, Result<Page>),
     Home(HomeLoad),
     Session(bool),
     Library {
@@ -74,6 +81,7 @@ enum Refresh {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MoreFor {
+    Playlist(u64),
     Search(u64),
     Library(LibrarySection, u64),
 }
@@ -82,6 +90,7 @@ enum MoreFor {
 struct HomeLoad {
     listen_again: Result<Vec<Track>>,
     for_you: Result<(String, Vec<Track>)>,
+    playlists: Result<Vec<Playlist>>,
 }
 
 struct Hovered {
@@ -142,6 +151,8 @@ struct App {
     browse_seq: u64,
     quit: bool,
     refresh: Refresh,
+    playlist_seq: u64,
+    playlist_pager: Option<Pager>,
 }
 
 pub async fn run(ytdlp: PathBuf) -> Result<()> {
@@ -230,6 +241,8 @@ fn new_app(
         browse_seq: 0,
         quit: false,
         refresh: Refresh::Ready,
+        playlist_seq: 0,
+        playlist_pager: None,
     };
     Ok((app, rx, player_rx))
 }
@@ -356,7 +369,7 @@ impl App {
                 self.data.lyrics.loading = false;
                 match result {
                     Ok(text) => self.data.lyrics.text = text,
-                    Err(error) => self.toast(ToastLevel::Error, format!("Lyrics failed: {error}")),
+                    Err(error) => self.fail("load lyrics", &error),
                 }
             }
             Msg::Cover(id, Ok(img))
@@ -370,11 +383,9 @@ impl App {
             }
             Msg::PreviewCover(key, result) => self.on_preview_cover(key, result),
             Msg::Login(result) => self.on_login(result),
-            Msg::SignedOut(Err(error)) => self.toast(
-                ToastLevel::Error,
-                format!("Could not clear the stored session: {error}"),
-            ),
+            Msg::SignedOut(Err(error)) => self.fail("finish signing out", &error),
             Msg::Refreshed(result) => self.on_refreshed(result),
+            Msg::Playlist(seq, result) => self.on_playlist(seq, result),
             Msg::Home(load) => self.on_home(load),
             Msg::Session(ok) => self.on_session(ok),
             Msg::Library {
@@ -415,12 +426,67 @@ impl App {
                 self.search_pager = page.pager;
                 self.data.search.results = Some(page.results);
             }
-            Err(error) => self.toast(ToastLevel::Error, format!("Search failed: {error}")),
+            Err(error) => self.fail("search", &error),
+        }
+    }
+
+    fn on_playlist(&mut self, seq: u64, result: Result<Page>) {
+        if seq != self.playlist_seq {
+            return;
+        }
+        match (result, self.data.home.open.as_mut()) {
+            (Ok(page), Some(open)) => {
+                if let SearchResults::Songs(tracks) = page.results {
+                    open.tracks = tracks;
+                }
+                open.loading = false;
+                open.more = Self::more_state(page.pager.is_some());
+                self.playlist_pager = page.pager;
+                self.view
+                    .home_tracks_list
+                    .select((!open.tracks.is_empty()).then_some(0));
+            }
+            (Err(error), _) => {
+                self.close_playlist();
+                self.fail("open that playlist", &error);
+            }
+            (Ok(_), None) => {}
+        }
+    }
+
+    fn on_more_playlist(&mut self, seq: u64, result: Result<Option<Page>>) {
+        let Some(open) = self
+            .data
+            .home
+            .open
+            .as_mut()
+            .filter(|_| seq == self.playlist_seq)
+        else {
+            return;
+        };
+        match result {
+            Ok(Some(page)) => {
+                if let SearchResults::Songs(tracks) = page.results {
+                    open.tracks.extend(tracks);
+                }
+                open.more = Self::more_state(page.pager.is_some());
+                self.playlist_pager = page.pager;
+            }
+            Ok(None) => open.more = More::Exhausted,
+            Err(error) => {
+                open.more = More::Exhausted;
+                self.fail("load more", &error);
+            }
         }
     }
 
     fn on_more(&mut self, target: MoreFor, result: Result<Option<Page>>) {
+        if let MoreFor::Playlist(seq) = target {
+            self.on_more_playlist(seq, result);
+            return;
+        }
         let (current, results, pager_slot, more) = match target {
+            MoreFor::Playlist(_) => return,
             MoreFor::Search(seq) => (
                 seq == self.search_seq,
                 &mut self.data.search.results,
@@ -448,7 +514,7 @@ impl App {
             Ok(None) => *more = More::Exhausted,
             Err(error) => {
                 *more = More::Exhausted;
-                self.toast(ToastLevel::Error, format!("Loading more failed: {error}"));
+                self.fail("load more", &error);
             }
         }
     }
@@ -477,6 +543,21 @@ impl App {
                     .map_or(0, SearchResults::len),
                 &mut self.data.library.more,
             ),
+            View::Home
+                if self.data.home.section == HomeSection::Playlists
+                    && self.data.home.focus == PlaylistsFocus::Tracks =>
+            {
+                let Some(open) = self.data.home.open.as_mut() else {
+                    return;
+                };
+                (
+                    MoreFor::Playlist(self.playlist_seq),
+                    &mut self.playlist_pager,
+                    self.view.home_tracks_list.selected(),
+                    open.tracks.len(),
+                    &mut open.more,
+                )
+            }
             View::Home | View::Browse | View::Queue | View::Lyrics => return,
         };
         let near_end = selected.is_some_and(|row| row + LOAD_MORE_MARGIN >= len);
@@ -511,7 +592,7 @@ impl App {
                     collection.tracks,
                 );
             }
-            Err(error) => self.toast(ToastLevel::Error, format!("Could not open: {error}")),
+            Err(error) => self.fail("open that", &error),
         }
     }
 
@@ -524,19 +605,26 @@ impl App {
         match load.listen_again {
             Ok(tracks) => self.data.home.listen_again = tracks,
             Err(error) if api::is_auth_error(&error) => self.expire(),
-            Err(error) => self.toast(ToastLevel::Error, format!("Listen again failed: {error}")),
+            Err(error) => self.fail("load Listen again", &error),
         }
         match load.for_you {
             Ok((label, tracks)) => {
                 (self.data.home.for_you_label, self.data.home.for_you) = (label, tracks);
             }
-            Err(error) => self.toast(
-                ToastLevel::Error,
-                format!("Recommendations failed: {error}"),
-            ),
+            Err(error) => self.fail("load recommendations", &error),
+        }
+        match load.playlists {
+            Ok(playlists) => self.data.home.playlists = playlists,
+            Err(error) if api::is_auth_error(&error) => self.expire(),
+            Err(error) => self.fail("load your playlists", &error),
         }
         let first = (!self.data.home.tracks().is_empty()).then_some(0);
         self.view.home_list.select(first);
+        if self.view.home_playlists_list.selected().is_none() {
+            self.view
+                .home_playlists_list
+                .select((!self.data.home.playlists.is_empty()).then_some(0));
+        }
     }
 
     fn on_radio(&mut self, seed_id: &str, mode: RadioMode, tracks: Result<Vec<Track>>) {
@@ -555,7 +643,7 @@ impl App {
         let tracks = match tracks {
             Ok(tracks) => tracks,
             Err(error) => {
-                self.toast(ToastLevel::Error, format!("Mix failed: {error}"));
+                self.fail("start the mix", &error);
                 if mode == RadioMode::Autoplay {
                     self.stop();
                 }
@@ -606,12 +694,12 @@ impl App {
             PlayerEvent::Failed(reason) => self.on_failed(&reason),
             PlayerEvent::Buffering => self.toast(ToastLevel::Info, "Buffering to seek…"),
             PlayerEvent::SeekFailed(reason) => {
-                self.toast(ToastLevel::Error, format!("Seek failed: {reason}"));
+                self.fail_with("Couldn't seek", &reason);
             }
             PlayerEvent::Unavailable(reason) => {
                 self.player = None;
                 self.stop();
-                self.toast(ToastLevel::Error, format!("Audio unavailable: {reason}"));
+                self.fail_with("Audio isn't available", &reason);
             }
         }
     }
@@ -622,7 +710,7 @@ impl App {
             .queue
             .current_track()
             .map_or_else(|| "track".to_owned(), |track| track.title.clone());
-        self.toast(ToastLevel::Error, format!("Can't play {title}: {reason}"));
+        self.fail_with(&format!("Can't play {title}"), reason);
         self.failures += 1;
         if self.failures > self.data.queue.tracks.len() {
             self.stop();
@@ -704,7 +792,7 @@ impl App {
             return;
         };
         let Some(player) = &self.player else {
-            self.toast(ToastLevel::Error, "audio output is not available");
+            self.toast(ToastLevel::Error, "Audio output isn't available");
             return;
         };
         player.load(&track.id);
@@ -931,7 +1019,8 @@ impl App {
                 if let Some(popup) = &mut self.data.account {
                     popup.busy = false;
                 }
-                self.toast(ToastLevel::Error, format!("Login failed: {error}"));
+                log("login", &format!("{error:#}"));
+                self.toast(ToastLevel::Error, format!("Couldn't sign in: {error}"));
             }
         }
     }
@@ -947,10 +1036,13 @@ impl App {
         self.view.library_list = ListState::default();
         match forgotten {
             Ok(()) => self.toast(ToastLevel::Info, "Signed out"),
-            Err(error) => self.toast(
-                ToastLevel::Error,
-                format!("Signed out, but the saved cookies could not be deleted: {error}"),
-            ),
+            Err(error) => {
+                log("delete saved cookies", &format!("{error:#}"));
+                self.toast(
+                    ToastLevel::Error,
+                    "Signed out, but the saved cookies could not be deleted",
+                );
+            }
         }
     }
 
@@ -958,7 +1050,7 @@ impl App {
         self.data.home.loading = true;
         let (api, personal) = (self.api.clone(), self.data.auth == AuthStatus::LoggedIn);
         self.spawn(async move {
-            let (listen_again, for_you) = tokio::join!(
+            let (listen_again, for_you, playlists) = tokio::join!(
                 async {
                     if personal {
                         api.listen_again().await
@@ -966,11 +1058,19 @@ impl App {
                         Ok(Vec::new())
                     }
                 },
-                api.recommended(personal)
+                api.recommended(personal),
+                async {
+                    if personal {
+                        api.saved_playlists().await
+                    } else {
+                        Ok(Vec::new())
+                    }
+                }
             );
             Msg::Home(HomeLoad {
                 listen_again,
                 for_you: for_you.map(|(label, tracks)| (label.to_owned(), tracks)),
+                playlists,
             })
         });
     }
@@ -1012,7 +1112,7 @@ impl App {
                 self.data.library.items = Some(page.results);
             }
             Err(_) if expired => self.expire(),
-            Err(error) => self.toast(ToastLevel::Error, format!("Library failed: {error}")),
+            Err(error) => self.fail("load your library", &error),
         }
     }
 }

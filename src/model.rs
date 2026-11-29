@@ -125,15 +125,17 @@ pub enum HomeSection {
     #[default]
     ListenAgain,
     ForYou,
+    Playlists,
 }
 
 impl HomeSection {
-    pub const ALL: [Self; 2] = [Self::ListenAgain, Self::ForYou];
+    pub const ALL: [Self; 3] = [Self::ListenAgain, Self::ForYou, Self::Playlists];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::ListenAgain => "Listen again",
             Self::ForYou => "For you",
+            Self::Playlists => "Playlists",
         }
     }
 }
