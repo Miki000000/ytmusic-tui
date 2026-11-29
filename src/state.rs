@@ -33,6 +33,15 @@ pub struct SearchState {
 }
 
 #[derive(Debug, Default)]
+pub struct Recommended {
+    /// Names the source, e.g. "Based on your history" or "Trending".
+    pub label: String,
+    pub tracks: Vec<Track>,
+    pub list: ListState,
+    pub loading: bool,
+}
+
+#[derive(Debug, Default)]
 pub struct BrowseState {
     pub title: String,
     /// e.g. "Album · Daft Punk · 2013".
@@ -292,6 +301,7 @@ pub struct State {
     pub playback: Playback,
     pub lyrics: LyricsState,
     pub library: LibraryState,
+    pub recommended: Recommended,
     pub auth: AuthStatus,
     pub account: Option<AccountPopup>,
     pub cover: Option<StatefulProtocol>,

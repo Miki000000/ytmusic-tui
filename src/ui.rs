@@ -7,7 +7,7 @@ mod theme;
 mod viz;
 
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Flex, Layout, Margin, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
@@ -156,34 +156,95 @@ fn toast(frame: &mut Frame<'_>, area: Rect, state: &State) {
     frame.render_widget(Paragraph::new(text).centered().block(block), rect);
 }
 
-const HELP: &[(&str, &str)] = &[
-    ("/", "focus search"),
-    ("Tab", "cycle kind / section"),
-    ("1 2 3 4", "switch view"),
-    ("L", "google account"),
-    ("j k ↑ ↓", "move"),
-    ("g G", "top / bottom"),
-    ("Enter", "play / open"),
-    ("a / A", "add / add all"),
-    ("Esc ⌫", "back"),
-    ("Space", "play / pause"),
-    ("n / p", "next / previous"),
-    ("← →", "seek ∓5s"),
-    ("+ -", "volume"),
-    ("s", "shuffle"),
-    ("r", "repeat off/all/one"),
-    ("R", "start radio"),
-    ("o", "toggle autoplay"),
-    ("d", "queue: remove"),
-    ("J / K", "queue: move down/up"),
-    ("?", "this help"),
-    ("q", "quit"),
+type Group = (&'static str, &'static [(&'static str, &'static str)]);
+
+const HELP_LEFT: &[Group] = &[
+    (
+        "Global",
+        &[
+            ("/", "focus search box"),
+            ("1 2 3 4", "switch view"),
+            ("L", "Google account"),
+            ("?  q", "help · quit (Ctrl-C)"),
+        ],
+    ),
+    (
+        "Playback",
+        &[
+            ("Space", "play / pause"),
+            ("n  p", "next / previous"),
+            ("←  →", "seek ∓5s"),
+            ("+  -", "volume"),
+            ("s r o", "shuffle/repeat/autoplay"),
+            ("R", "radio from selection"),
+        ],
+    ),
+    (
+        "Lists  (all views)",
+        &[
+            ("j k ↑ ↓", "move"),
+            ("g  G", "top / bottom"),
+            ("Enter", "play / open"),
+            ("a", "add to queue"),
+            ("Esc ⌫", "back"),
+        ],
+    ),
 ];
 
+const HELP_RIGHT: &[Group] = &[
+    (
+        "Search",
+        &[
+            ("Tab ⇧Tab", "cycle Songs/Albums/…"),
+            ("Enter", "submit (in box)"),
+            ("Esc", "leave box · clear results"),
+            ("← → Home", "cursor  (End too)"),
+            ("Del ⌫", "erase"),
+            ("", "no query shows quick picks"),
+        ],
+    ),
+    (
+        "Per view",
+        &[
+            ("Tab ⇧Tab", "Library: cycle section"),
+            ("A", "Browse: add all"),
+            ("d", "Queue: remove"),
+            ("J  K", "Queue: move down / up"),
+            ("j  k", "Lyrics: scroll"),
+        ],
+    ),
+    (
+        "Account popup  (L)",
+        &[
+            ("j k ↑ ↓", "move"),
+            ("Enter", "log in / out"),
+            ("Esc  q", "close"),
+        ],
+    ),
+];
+
+fn help_lines(groups: &[Group]) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (i, (title, rows)) in groups.iter().enumerate() {
+        if i > 0 {
+            lines.push(Line::default());
+        }
+        lines.push(Line::styled(*title, bold(MAUVE)));
+        for (key, desc) in *rows {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{key:<9} "), bold(PEACH)),
+                Span::styled(*desc, if key.is_empty() { dim() } else { fg(TEXT) }),
+            ]));
+        }
+    }
+    lines
+}
+
 fn help(frame: &mut Frame<'_>, area: Rect) {
-    let per_col = HELP.len().div_ceil(2);
-    let w = 70.min(area.width);
-    let h = (u16::try_from(per_col).unwrap_or(0) + 4).min(area.height);
+    let (left, right) = (help_lines(HELP_LEFT), help_lines(HELP_RIGHT));
+    let tall = u16::try_from(left.len().max(right.len())).unwrap_or(u16::MAX);
+    let w = 84.min(area.width);
+    let h = (tall + 2).min(area.height);
     let rect = area.centered(Constraint::Length(w), Constraint::Length(h));
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -191,26 +252,14 @@ fn help(frame: &mut Frame<'_>, area: Rect) {
         .title(Line::styled(" Keys ", bold(MAUVE)))
         .title_bottom(Line::styled(" any key closes ", dim()).right_aligned())
         .style(ratatui::style::Style::new().bg(theme::color(SURFACE)));
-    let inner = block.inner(rect).inner(Margin::new(2, 1));
+    let inner = block.inner(rect).inner(Margin::new(2, 0));
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
     let cols = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)])
-        .flex(Flex::Start)
+        .spacing(2)
         .split(inner);
-    for (col, area) in cols.iter().enumerate() {
-        let lines: Vec<Line<'_>> = HELP
-            .iter()
-            .skip(col * per_col)
-            .take(per_col)
-            .map(|(k, d)| {
-                Line::from(vec![
-                    Span::styled(format!("{k:<9}"), bold(PEACH)),
-                    Span::styled(*d, fg(TEXT)),
-                ])
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(lines), *area);
-    }
+    frame.render_widget(Paragraph::new(left), cols[0]);
+    frame.render_widget(Paragraph::new(right), cols[1]);
 }
 
 fn pane<'a>(title: &str, sub: &str, active: bool) -> Block<'a> {

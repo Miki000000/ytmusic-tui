@@ -125,6 +125,11 @@ impl App {
             KeyCode::Esc | KeyCode::Backspace if self.state.view == View::Browse => {
                 self.state.view = self.origin;
             }
+            KeyCode::Esc | KeyCode::Backspace
+                if self.state.view == View::Search && self.state.search.results.is_some() =>
+            {
+                self.state.search.results = None;
+            }
             KeyCode::Char('1') | KeyCode::Esc | KeyCode::Backspace => {
                 self.state.view = View::Search;
             }
@@ -185,6 +190,9 @@ impl App {
     fn move_selection(&mut self, down: bool) {
         let s = &mut self.state;
         match s.view {
+            View::Search if s.search.results.is_none() => {
+                step(&mut s.recommended.list, s.recommended.tracks.len(), down);
+            }
             View::Search => step(
                 &mut s.search.list,
                 s.search.results.as_ref().map_or(0, SearchResults::len),
@@ -210,6 +218,9 @@ impl App {
     fn jump(&mut self, bottom: bool) {
         let s = &mut self.state;
         let (list, len) = match s.view {
+            View::Search if s.search.results.is_none() => {
+                (&mut s.recommended.list, s.recommended.tracks.len())
+            }
             View::Search => (
                 &mut s.search.list,
                 s.search.results.as_ref().map_or(0, SearchResults::len),
@@ -231,6 +242,11 @@ impl App {
     fn selected_track(&self) -> Option<Track> {
         let s = &self.state;
         match s.view {
+            View::Search if s.search.results.is_none() => s
+                .recommended
+                .tracks
+                .get(s.recommended.list.selected()?)
+                .cloned(),
             View::Search => match (&s.search.results, s.search.list.selected()) {
                 (Some(SearchResults::Songs(v)), Some(i)) => v.get(i).cloned(),
                 _ => None,
@@ -247,6 +263,13 @@ impl App {
 
     fn activate(&mut self) {
         match self.state.view {
+            View::Search if self.state.search.results.is_none() => {
+                let Some(i) = self.state.recommended.list.selected() else {
+                    return;
+                };
+                let songs = self.state.recommended.tracks.clone();
+                self.play_song(songs, i, true);
+            }
             View::Search => self.activate_result(false),
             View::Library => self.activate_result(true),
             View::Browse => {

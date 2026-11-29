@@ -30,6 +30,7 @@ enum Msg {
     Lyrics(String, Result<Option<String>, String>),
     Cover(String, Result<DynamicImage, String>),
     Login(Result<(), String>),
+    Recommended(Result<(String, Vec<Track>), String>),
     Session(bool),
     Library {
         section: LibrarySection,
@@ -117,6 +118,8 @@ async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker) -> Result<()
     };
     if let Some(cookies) = auth::load() {
         app.start_session(cookies);
+    } else {
+        app.load_recommended();
     }
     let mut events = EventStream::new();
     let mut tick = interval(Duration::from_millis(33));
@@ -210,6 +213,17 @@ impl App {
                 self.state.cover = Some(self.picker.new_resize_protocol(img));
             }
             Msg::Login(result) => self.on_login(result),
+            Msg::Recommended(result) => {
+                let r = &mut self.state.recommended;
+                r.loading = false;
+                match result {
+                    Ok((label, tracks)) => {
+                        r.list.select((!tracks.is_empty()).then_some(0));
+                        (r.label, r.tracks) = (label, tracks);
+                    }
+                    Err(e) => self.toast(ToastLevel::Error, format!("Recommendations failed: {e}")),
+                }
+            }
             Msg::Session(ok) => self.on_session(ok),
             Msg::Library {
                 section,
@@ -311,6 +325,10 @@ impl App {
         let query = s.input.trim().to_owned();
         s.editing = false;
         if query.is_empty() {
+            s.results = None;
+            s.query.clear();
+            s.loading = false;
+            self.search_seq += 1;
             return;
         }
         s.loading = true;
@@ -464,9 +482,11 @@ impl App {
     fn on_session(&mut self, ok: bool) {
         if !ok {
             self.expire();
+            self.load_recommended();
             return;
         }
         self.state.auth = AuthStatus::LoggedIn;
+        self.load_recommended();
         if self.state.view == View::Library {
             self.load_library();
         }
@@ -497,6 +517,7 @@ impl App {
             Ok(()) => {
                 self.state.account = None;
                 self.state.auth = AuthStatus::LoggedIn;
+                self.load_recommended();
                 self.toast(ToastLevel::Info, "Signed in");
                 self.state.library.items = None;
                 if self.state.view == View::Library {
@@ -518,8 +539,22 @@ impl App {
         auth::forget();
         self.state.account = None;
         self.state.auth = AuthStatus::LoggedOut;
+        self.load_recommended();
         self.state.library = crate::state::LibraryState::default();
         self.toast(ToastLevel::Info, "Signed out");
+    }
+
+    fn load_recommended(&mut self) {
+        self.state.recommended.loading = true;
+        let (api, personal) = (self.api.clone(), self.state.auth == AuthStatus::LoggedIn);
+        self.spawn(async move {
+            let result = api.recommended(personal).await;
+            Msg::Recommended(
+                result
+                    .map(|(l, t)| (l.to_owned(), t))
+                    .map_err(|e| e.to_string()),
+            )
+        });
     }
 
     fn load_library(&mut self) {

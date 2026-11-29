@@ -101,7 +101,50 @@ fn tabs(
     frame.render_widget(Paragraph::new(hint), area);
 }
 
+fn recommended_pane(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
+    let tick = state.tick;
+    let playing = state.queue.current_track().map(|t| t.id.clone());
+    let rec = &mut state.recommended;
+    let sub = if rec.tracks.is_empty() {
+        String::new()
+    } else {
+        format!("{} songs", rec.tracks.len())
+    };
+    let block = pane(&format!("✦ {}", rec.label), &sub, !state.search.editing);
+    let inner = block.inner(area).inner(Margin::new(1, 0));
+    frame.render_widget(block, area);
+    if !rec.tracks.is_empty() {
+        let current = |_: usize, t: &Track| playing.as_deref() == Some(t.id.as_str());
+        let marks = Marks {
+            tick,
+            current: &current,
+        };
+        track_table(frame, inner, &mut rec.list, &rec.tracks, &marks);
+    } else if rec.loading {
+        empty_state(
+            frame,
+            inner,
+            tick,
+            ("Finding songs for you…", ""),
+            Icon::Spinner,
+        );
+    } else {
+        let hint = "Press / and type a song, album, artist or playlist";
+        empty_state(
+            frame,
+            inner,
+            tick,
+            ("Find your next favourite track", hint),
+            Icon::Notes,
+        );
+    }
+}
+
 fn results_pane(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
+    if state.search.results.is_none() && !state.search.loading {
+        recommended_pane(frame, area, state);
+        return;
+    }
     let tick = state.tick;
     let playing = state.queue.current_track().map(|t| t.id.clone());
     let search = &mut state.search;

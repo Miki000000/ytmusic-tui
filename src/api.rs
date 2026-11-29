@@ -196,6 +196,25 @@ impl Api {
         Ok(Some(q.music_lyrics(id).await?.body))
     }
 
+    pub async fn recommended(&self, personal: bool) -> Result<(&'static str, Vec<Track>)> {
+        if personal && let Ok(picks) = self.personal_picks().await {
+            return Ok(picks);
+        }
+        let charts = self.rp.query().music_charts(None).await?;
+        Ok(("Trending", tracks(charts.trending_tracks, None)))
+    }
+
+    async fn personal_picks(&self) -> Result<(&'static str, Vec<Track>)> {
+        let q = self.rp.query();
+        let history = q.music_history().await?;
+        let seed = history
+            .items
+            .first()
+            .ok_or_else(|| color_eyre::eyre::eyre!("empty history"))?;
+        let radio = q.music_radio_track(&seed.item.id).await?;
+        Ok(("Based on your history", tracks(radio.items, None)))
+    }
+
     pub async fn authenticate(&self, netscape_cookies: &str) -> Result<()> {
         Ok(self.rp.user_auth_set_cookie_txt(netscape_cookies).await?)
     }
