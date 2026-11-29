@@ -17,7 +17,7 @@ nix develop -c cargo deny check
 
 `.githooks/pre-commit` (wired by the dev shell) runs all of the above plus a dev `cargo build`; never commit with `--no-verify`.
 
-`cargo xtask lint` is the project's semantic linter, AST-based and deterministic. Rules, levels (`deny` fails, `warn` reports; `cargo xtask measure <rule>` counts one rule's findings), what each one catches, and the fixtures are documented in [`xtask/README.md`](xtask/README.md). Suppress a finding only with `// lint-allow(rule): reason` placed directly above the line the finding is reported on (it also works trailing on that line), and only when justified; an allow that suppresses nothing is itself an error. Name numbers with a `const` (`magic-number`) and pass enums instead of bare `true`/`false` to this crate's functions (`bool-literal-arg`).
+`cargo xtask lint` is the project's semantic linter, AST-based and deterministic; every finding fails it. What each rule catches, `cargo xtask measure <rule>`, and the fixtures are documented in [`xtask/README.md`](xtask/README.md). Suppress a finding only with `// lint-allow(rule): reason` placed directly above the line the finding is reported on (it also works trailing on that line), and only when justified; an allow that suppresses nothing is itself an error. Name numbers with a `const` (`magic-number`) and pass enums instead of bare `true`/`false` to this crate's functions (`bool-literal-arg`).
 
 ## Hard rules
 
