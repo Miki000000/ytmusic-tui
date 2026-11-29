@@ -126,6 +126,8 @@ pub struct QueueState {
     /// Shuffle play order of the current pass; always ends with `current`.
     history: Vec<usize>,
     rng: u64,
+    /// Shuffle pick promised by `peek_next`, so a prefetched track is the one that plays.
+    upcoming: Option<usize>,
 }
 
 impl QueueState {
@@ -146,6 +148,7 @@ impl QueueState {
     }
 
     pub fn reset_history(&mut self) {
+        self.upcoming = None;
         self.history.clear();
         if self.shuffle {
             self.history.extend(self.current);
@@ -175,6 +178,13 @@ impl QueueState {
             return self.current.or(Some(0));
         }
         if self.shuffle {
+            if let Some(u) = self
+                .upcoming
+                .take()
+                .filter(|u| *u < len && !self.history.contains(u))
+            {
+                return Some(u);
+            }
             let mut pool: Vec<usize> = (0..len).filter(|i| !self.history.contains(i)).collect();
             if pool.is_empty() {
                 if self.repeat == Repeat::Off {
@@ -192,6 +202,12 @@ impl QueueState {
             Some(_) => (self.repeat != Repeat::Off).then_some(0),
             None => Some(0),
         }
+    }
+
+    pub fn peek_next(&mut self) -> Option<usize> {
+        let next = self.next(true);
+        self.upcoming = next.filter(|_| self.shuffle);
+        next
     }
 
     pub fn prev(&mut self) -> Option<usize> {

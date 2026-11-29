@@ -1,4 +1,5 @@
 mod keys;
+mod prefetch;
 
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use crate::state::{AuthStatus, LibrarySection, PlayStatus, State, Toast, ToastLe
 use crate::visualizer::Visualizer;
 use crate::{art, ui};
 
+const HOVER_DELAY: Duration = Duration::from_millis(300);
 const BANDS: usize = 64;
 const TOAST_TTL: Duration = Duration::from_secs(4);
 const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
@@ -30,6 +32,7 @@ enum Msg {
     Lyrics(String, Result<Option<String>, String>),
     Cover(String, Result<DynamicImage, String>),
     Login(Result<(), String>),
+    Stream(String, Option<String>),
     Recommended(Result<(String, Vec<Track>), String>),
     Session(bool),
     Library {
@@ -61,6 +64,9 @@ struct App {
     tx: UnboundedSender<Msg>,
     paused: bool,
     failures: usize,
+    streams: prefetch::Streams,
+    direct: Option<String>,
+    hover: Option<(String, Instant)>,
     origin: View,
     search_seq: u64,
     browse_seq: u64,
@@ -111,6 +117,9 @@ async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker) -> Result<()
         tx,
         paused: false,
         failures: 0,
+        streams: prefetch::Streams::new(),
+        direct: None,
+        hover: None,
         origin: View::Search,
         search_seq: 0,
         browse_seq: 0,
@@ -168,6 +177,7 @@ impl App {
         {
             self.state.toast = None;
         }
+        self.prefetch_hovered();
         let playing = self.state.playback.status == PlayStatus::Playing;
         self.viz.fill(&mut self.state.spectrum, playing);
         self.state.spectrum_live = self.viz.is_live();
@@ -213,6 +223,7 @@ impl App {
                 self.state.cover = Some(self.picker.new_resize_protocol(img));
             }
             Msg::Login(result) => self.on_login(result),
+            Msg::Stream(id, url) => self.streams.finish(id, url),
             Msg::Recommended(result) => {
                 let r = &mut self.state.recommended;
                 r.loading = false;
@@ -294,6 +305,7 @@ impl App {
                 } else {
                     PlayStatus::Playing
                 };
+                self.prefetch_next();
             }
             PlayerEvent::Ended => self.advance(true),
             PlayerEvent::Failed(e) => self.on_failed(&e),
@@ -306,6 +318,13 @@ impl App {
     }
 
     fn on_failed(&mut self, reason: &str) {
+        if let Some(id) = self.direct.take() {
+            self.streams.forget(&id);
+            if let Some(p) = &self.player {
+                p.load(&id, None);
+                return;
+            }
+        }
         let title = self
             .state
             .queue
@@ -393,7 +412,9 @@ impl App {
             self.toast(ToastLevel::Error, "mpv is not running");
             return;
         };
-        player.load(&track.id);
+        let stream = self.streams.get(&track.id);
+        player.load(&track.id, stream.as_deref());
+        self.direct = stream.map(|_| track.id.clone());
         self.paused = false;
         self.state.queue.set_current(i);
         self.state.queue.list.select(Some(i));
@@ -403,6 +424,42 @@ impl App {
         pb.duration = track.duration.unwrap_or_default();
         self.state.cover = None;
         self.load_extras(&track);
+    }
+
+    fn prefetch(&mut self, id: &str) {
+        let Some(permits) = self.streams.begin(id) else {
+            return;
+        };
+        let id = id.to_owned();
+        self.spawn(async move {
+            let url = prefetch::resolve(&id, &permits).await.ok();
+            Msg::Stream(id, url)
+        });
+    }
+
+    fn prefetch_next(&mut self) {
+        let next = self
+            .state
+            .queue
+            .peek_next()
+            .and_then(|i| self.state.queue.tracks.get(i))
+            .map(|t| t.id.clone());
+        if let Some(id) = next {
+            self.prefetch(&id);
+        }
+    }
+
+    fn prefetch_hovered(&mut self) {
+        let id = self.selected_track().map(|t| t.id);
+        match (id, &self.hover) {
+            (Some(id), Some((h, since))) if *h == id => {
+                if since.elapsed() >= HOVER_DELAY {
+                    self.prefetch(&id);
+                }
+            }
+            (Some(id), _) => self.hover = Some((id, Instant::now())),
+            (None, _) => self.hover = None,
+        }
     }
 
     fn load_extras(&mut self, track: &Track) {

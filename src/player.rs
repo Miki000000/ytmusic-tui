@@ -65,13 +65,14 @@ impl Player {
             .ok();
     }
 
-    pub fn load(&self, id: &str) {
+    /// A direct `stream` URL skips mpv's slow per-track yt-dlp resolve.
+    pub fn load(&self, id: &str, stream: Option<&str>) {
         self.send(&json!(["set_property", "pause", false]));
-        self.send(&json!([
-            "loadfile",
-            format!("https://music.youtube.com/watch?v={id}"),
-            "replace"
-        ]));
+        let url = stream.map_or_else(
+            || format!("https://music.youtube.com/watch?v={id}"),
+            str::to_owned,
+        );
+        self.send(&json!(["loadfile", url, "replace"]));
     }
 
     pub fn stop(&self) {

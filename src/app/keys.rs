@@ -239,7 +239,7 @@ impl App {
         list.select((len > 0).then(|| if bottom { len - 1 } else { 0 }));
     }
 
-    fn selected_track(&self) -> Option<Track> {
+    pub(super) fn selected_track(&self) -> Option<Track> {
         let s = &self.state;
         match s.view {
             View::Search if s.search.results.is_none() => s
