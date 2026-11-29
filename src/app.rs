@@ -9,17 +9,21 @@ use futures_util::StreamExt as _;
 use image::DynamicImage;
 use ratatui::DefaultTerminal;
 use ratatui_image::picker::Picker;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::api::{self, Api};
 use crate::auth;
 use crate::model::{Collection, SearchResults, Track};
 use crate::player::{Player, PlayerEvent};
-use crate::state::{AuthStatus, LibrarySection, PlayStatus, State, Toast, ToastLevel, View};
+use crate::state::{
+    Advance, AuthStatus, LibrarySection, PlayStatus, Preview, State, Toast, ToastLevel, View,
+};
 use crate::visualizer::Visualizer;
 use crate::{art, ui};
 
+const PREVIEW_CACHE: usize = 32;
+const TICK_INTERVAL: Duration = Duration::from_millis(33);
 const HOVER_DELAY: Duration = Duration::from_millis(300);
 const BANDS: usize = 64;
 const TOAST_TTL: Duration = Duration::from_secs(4);
@@ -31,6 +35,7 @@ enum Msg {
     Browse(u64, Result<Collection, String>),
     Lyrics(String, Result<Option<String>, String>),
     Cover(String, Result<DynamicImage, String>),
+    PreviewCover(String, Result<DynamicImage, String>),
     Login(Result<(), String>),
     Stream(String, Option<String>),
     Recommended(Result<(String, Vec<Track>), String>),
@@ -42,9 +47,46 @@ enum Msg {
     },
     Radio {
         seed: Track,
-        replace: bool,
+        mode: RadioMode,
         tracks: Result<Vec<Track>, String>,
     },
+}
+
+struct Hovered {
+    key: String,
+    title: String,
+    subtitle: String,
+    cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RadioMode {
+    Replace,
+    Append,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Forward,
+    Backward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueMode {
+    Replace,
+    AfterCurrent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultsFrom {
+    Search,
+    Library,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -67,6 +109,8 @@ struct App {
     streams: prefetch::Streams,
     direct: Option<String>,
     hover: Option<(String, Instant)>,
+    preview_hover: Option<(String, Instant)>,
+    preview_cache: Vec<(String, DynamicImage)>,
     origin: View,
     search_seq: u64,
     browse_seq: u64,
@@ -89,25 +133,27 @@ pub async fn run() -> Result<()> {
     result
 }
 
-async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker) -> Result<()> {
-    let (tx, mut rx) = unbounded_channel();
+fn new_app(
+    picker: Picker,
+) -> Result<(App, UnboundedReceiver<Msg>, UnboundedReceiver<PlayerEvent>)> {
+    let (tx, rx) = unbounded_channel();
     let mut state = State {
         spectrum: vec![0.0; BANDS],
         ..State::default()
     };
     state.queue.autoplay = true;
-    let (player, mut player_rx) = match Player::spawn(state.playback.volume) {
+    let (player, player_rx) = match Player::spawn(state.playback.volume) {
         Ok((player, events)) => (Some(player), events),
-        Err(e) => {
+        Err(error) => {
             state.toast = Some(Toast {
-                text: format!("mpv unavailable: {e}"),
+                text: format!("mpv unavailable: {error}"),
                 level: ToastLevel::Error,
                 since: Instant::now(),
             });
             (None, unbounded_channel().1)
         }
     };
-    let mut app = App {
+    let app = App {
         state,
         api: Api::new()?,
         http: reqwest::Client::new(),
@@ -120,24 +166,31 @@ async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker) -> Result<()
         streams: prefetch::Streams::new(),
         direct: None,
         hover: None,
+        preview_hover: None,
+        preview_cache: Vec::new(),
         origin: View::Search,
         search_seq: 0,
         browse_seq: 0,
         quit: false,
     };
-    if let Some(cookies) = auth::load() {
+    Ok((app, rx, player_rx))
+}
+
+async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker) -> Result<()> {
+    let (mut app, mut rx, mut player_rx) = new_app(picker)?;
+    if let Some(cookies) = tokio::task::spawn_blocking(auth::load).await? {
         app.start_session(cookies);
     } else {
         app.load_recommended();
     }
     let mut events = EventStream::new();
-    let mut tick = interval(Duration::from_millis(33));
+    let mut tick = interval(TICK_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     while !app.quit {
         tokio::select! {
             _ = tick.tick() => {
                 app.on_tick();
-                terminal.draw(|f| ui::draw(f, &mut app.state)).map(|_| ())?;
+                terminal.draw(|frame| ui::draw(frame, &mut app.state)).map(|_| ())?;
             }
             Some(event) = events.next() => {
                 if let Event::Key(key) = event? {
@@ -149,6 +202,17 @@ async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker) -> Result<()
         }
     }
     Ok(())
+}
+
+impl From<Track> for Hovered {
+    fn from(track: Track) -> Self {
+        Self {
+            key: track.id,
+            title: track.title,
+            subtitle: track.artists,
+            cover_url: track.cover_url,
+        }
+    }
 }
 
 impl App {
@@ -178,6 +242,7 @@ impl App {
             self.state.toast = None;
         }
         self.prefetch_hovered();
+        self.update_preview();
         let playing = self.state.playback.status == PlayStatus::Playing;
         self.viz.fill(&mut self.state.spectrum, playing);
         self.state.spectrum_live = self.viz.is_live();
@@ -185,103 +250,136 @@ impl App {
 
     fn on_msg(&mut self, msg: Msg) {
         match msg {
-            Msg::Search(seq, result) if seq == self.search_seq => {
-                self.state.search.loading = false;
-                match result {
-                    Ok(results) => {
-                        self.state
-                            .search
-                            .list
-                            .select((!results.is_empty()).then_some(0));
-                        self.state.search.results = Some(results);
-                    }
-                    Err(e) => self.toast(ToastLevel::Error, format!("Search failed: {e}")),
-                }
-            }
-            Msg::Browse(seq, result) if seq == self.browse_seq => {
-                self.state.browse.loading = false;
-                match result {
-                    Ok(c) => {
-                        let b = &mut self.state.browse;
-                        b.list.select((!c.tracks.is_empty()).then_some(0));
-                        (b.title, b.subtitle, b.cover_url, b.tracks) =
-                            (c.title, c.subtitle, c.cover_url, c.tracks);
-                    }
-                    Err(e) => self.toast(ToastLevel::Error, format!("Could not open: {e}")),
-                }
-            }
+            Msg::Search(seq, result) if seq == self.search_seq => self.on_search(result),
+            Msg::Browse(seq, result) if seq == self.browse_seq => self.on_browse(result),
             Msg::Lyrics(id, result) if self.state.lyrics.track_id.as_deref() == Some(&id) => {
                 self.state.lyrics.loading = false;
                 match result {
                     Ok(text) => self.state.lyrics.text = text,
-                    Err(e) => self.toast(ToastLevel::Error, format!("Lyrics failed: {e}")),
+                    Err(error) => self.toast(ToastLevel::Error, format!("Lyrics failed: {error}")),
                 }
             }
             Msg::Cover(id, Ok(img))
-                if self.state.queue.current_track().is_some_and(|t| t.id == id) =>
+                if self
+                    .state
+                    .queue
+                    .current_track()
+                    .is_some_and(|track| track.id == id) =>
             {
                 self.state.cover = Some(self.picker.new_resize_protocol(img));
             }
+            Msg::PreviewCover(key, Ok(img)) => self.on_preview_cover(key, img),
             Msg::Login(result) => self.on_login(result),
             Msg::Stream(id, url) => self.streams.finish(id, url),
-            Msg::Recommended(result) => {
-                let r = &mut self.state.recommended;
-                r.loading = false;
-                match result {
-                    Ok((label, tracks)) => {
-                        r.list.select((!tracks.is_empty()).then_some(0));
-                        (r.label, r.tracks) = (label, tracks);
-                    }
-                    Err(e) => self.toast(ToastLevel::Error, format!("Recommendations failed: {e}")),
-                }
-            }
+            Msg::Recommended(result) => self.on_recommended(result),
             Msg::Session(ok) => self.on_session(ok),
             Msg::Library {
                 section,
                 result,
                 expired,
             } if section == self.state.library.section => self.on_library(result, expired),
-            Msg::Radio {
-                seed,
-                replace,
-                tracks,
-            } => self.on_radio(seed, replace, tracks),
+            Msg::Radio { seed, mode, tracks } => self.on_radio(seed, mode, tracks),
             Msg::Search(..)
             | Msg::Browse(..)
             | Msg::Lyrics(..)
             | Msg::Cover(..)
+            | Msg::PreviewCover(_, Err(_))
             | Msg::Library { .. } => {}
         }
     }
 
-    fn on_radio(&mut self, seed: Track, replace: bool, tracks: Result<Vec<Track>, String>) {
+    fn on_search(&mut self, result: Result<SearchResults, String>) {
+        self.state.search.loading = false;
+        match result {
+            Ok(results) => {
+                self.state
+                    .search
+                    .list
+                    .select((!results.is_empty()).then_some(0));
+                self.state.search.results = Some(results);
+            }
+            Err(error) => self.toast(ToastLevel::Error, format!("Search failed: {error}")),
+        }
+    }
+
+    fn on_browse(&mut self, result: Result<Collection, String>) {
+        self.state.browse.loading = false;
+        match result {
+            Ok(collection) => {
+                let browse = &mut self.state.browse;
+                browse
+                    .list
+                    .select((!collection.tracks.is_empty()).then_some(0));
+                (
+                    browse.title,
+                    browse.subtitle,
+                    browse.cover_url,
+                    browse.tracks,
+                ) = (
+                    collection.title,
+                    collection.subtitle,
+                    collection.cover_url,
+                    collection.tracks,
+                );
+            }
+            Err(error) => self.toast(ToastLevel::Error, format!("Could not open: {error}")),
+        }
+    }
+
+    fn on_preview_cover(&mut self, key: String, img: DynamicImage) {
+        if let Some(preview) = self.state.preview.as_mut().filter(|p| p.key == key) {
+            preview.cover = Some(self.picker.new_resize_protocol(img.clone()));
+        }
+        self.preview_cache.retain(|(cached, _)| *cached != key);
+        if self.preview_cache.len() >= PREVIEW_CACHE {
+            drop(self.preview_cache.remove(0));
+        }
+        self.preview_cache.push((key, img));
+    }
+
+    fn on_recommended(&mut self, result: Result<(String, Vec<Track>), String>) {
+        let recommended = &mut self.state.recommended;
+        recommended.loading = false;
+        match result {
+            Ok((label, tracks)) => {
+                recommended.list.select((!tracks.is_empty()).then_some(0));
+                (recommended.label, recommended.tracks) = (label, tracks);
+            }
+            Err(error) => self.toast(
+                ToastLevel::Error,
+                format!("Recommendations failed: {error}"),
+            ),
+        }
+    }
+
+    fn on_radio(&mut self, seed: Track, mode: RadioMode, tracks: Result<Vec<Track>, String>) {
         let tracks = match tracks {
-            Ok(t) => t,
-            Err(e) => {
-                self.toast(ToastLevel::Error, format!("Radio failed: {e}"));
-                if !replace {
+            Ok(tracks) => tracks,
+            Err(error) => {
+                self.toast(ToastLevel::Error, format!("Radio failed: {error}"));
+                if mode == RadioMode::Append {
                     self.stop();
                 }
                 return;
             }
         };
-        let q = &mut self.state.queue;
-        let start = if replace {
-            q.tracks = vec![seed];
+        let queue = &mut self.state.queue;
+        let start = if mode == RadioMode::Replace {
+            queue.tracks = vec![seed];
             0
         } else {
-            q.tracks.len()
+            queue.tracks.len()
         };
-        for t in tracks {
-            if !q.tracks.iter().any(|x| x.id == t.id) {
-                q.tracks.push(t);
+        for track in tracks {
+            if !queue.tracks.iter().any(|queued| queued.id == track.id) {
+                queue.tracks.push(track);
             }
         }
-        if replace {
-            q.current = None;
-            q.reset_history();
+        if mode == RadioMode::Replace {
+            queue.current = None;
+            queue.reset_history();
         }
-        if start < q.tracks.len() {
+        if start < queue.tracks.len() {
             self.play_index(start);
         } else {
             self.stop();
@@ -291,12 +389,14 @@ impl App {
     fn on_player(&mut self, event: PlayerEvent) {
         let pb = &mut self.state.playback;
         match event {
-            PlayerEvent::Position(p) if pb.status != PlayStatus::Loading => pb.position = p,
+            PlayerEvent::Position(position) if pb.status != PlayStatus::Loading => {
+                pb.position = position;
+            }
             PlayerEvent::Position(_) => {}
-            PlayerEvent::Length(d) => pb.duration = d,
-            PlayerEvent::Paused(p) => {
-                self.paused = p;
-                match (pb.status, p) {
+            PlayerEvent::Length(length) => pb.duration = length,
+            PlayerEvent::Paused(paused) => {
+                self.paused = paused;
+                match (pb.status, paused) {
                     (PlayStatus::Playing, true) => pb.status = PlayStatus::Paused,
                     (PlayStatus::Paused, false) => pb.status = PlayStatus::Playing,
                     _ => {}
@@ -311,8 +411,8 @@ impl App {
                 };
                 self.prefetch_next();
             }
-            PlayerEvent::Ended => self.advance(true),
-            PlayerEvent::Failed(e) => self.on_failed(&e),
+            PlayerEvent::Ended => self.advance(Advance::Auto),
+            PlayerEvent::Failed(reason) => self.on_failed(&reason),
             PlayerEvent::Died => {
                 self.player = None;
                 self.stop();
@@ -324,8 +424,8 @@ impl App {
     fn on_failed(&mut self, reason: &str) {
         if let Some(id) = self.direct.take() {
             self.streams.forget(&id);
-            if let Some(p) = &self.player {
-                p.load(&id, None);
+            if let Some(player) = &self.player {
+                player.load(&id, None);
                 return;
             }
         }
@@ -333,36 +433,38 @@ impl App {
             .state
             .queue
             .current_track()
-            .map_or_else(|| "track".to_owned(), |t| t.title.clone());
+            .map_or_else(|| "track".to_owned(), |track| track.title.clone());
         self.toast(ToastLevel::Error, format!("Can't play {title}: {reason}"));
         self.failures += 1;
         if self.failures > self.state.queue.tracks.len() {
             self.stop();
         } else {
-            self.advance(false);
+            self.advance(Advance::Manual);
         }
     }
 
     fn search(&mut self) {
-        let s = &mut self.state.search;
-        let query = s.input.trim().to_owned();
-        s.editing = false;
+        let search = &mut self.state.search;
+        let query = search.input.trim().to_owned();
+        search.editing = false;
         if query.is_empty() {
-            s.results = None;
-            s.query.clear();
-            s.loading = false;
+            search.results = None;
+            search.query.clear();
+            search.loading = false;
             self.search_seq += 1;
             return;
         }
-        s.loading = true;
-        s.query.clone_from(&query);
-        s.results = None;
+        search.loading = true;
+        search.query.clone_from(&query);
+        search.results = None;
         self.search_seq += 1;
-        let (seq, kind, api) = (self.search_seq, s.kind, self.api.clone());
+        let (seq, kind, api) = (self.search_seq, search.kind, self.api.clone());
         self.spawn(async move {
             Msg::Search(
                 seq,
-                api.search(kind, &query).await.map_err(|e| e.to_string()),
+                api.search(kind, &query)
+                    .await
+                    .map_err(|error| error.to_string()),
             )
         });
     }
@@ -388,8 +490,8 @@ impl App {
         });
     }
 
-    fn start_radio(&mut self, seed: Track, replace: bool) {
-        if replace {
+    fn start_radio(&mut self, seed: Track, mode: RadioMode) {
+        if mode == RadioMode::Replace {
             self.toast(
                 ToastLevel::Info,
                 format!("Starting radio from {}", seed.title),
@@ -400,11 +502,7 @@ impl App {
         let api = self.api.clone();
         self.spawn(async move {
             let tracks = api.radio(&seed.id).await.map_err(|e| e.to_string());
-            Msg::Radio {
-                seed,
-                replace,
-                tracks,
-            }
+            Msg::Radio { seed, mode, tracks }
         });
     }
 
@@ -456,7 +554,7 @@ impl App {
     fn prefetch_hovered(&mut self) {
         let id = self.selected_track().map(|t| t.id);
         match (id, &self.hover) {
-            (Some(id), Some((h, since))) if *h == id => {
+            (Some(id), Some((hovered, since))) if *hovered == id => {
                 if since.elapsed() >= HOVER_DELAY {
                     self.prefetch(&id);
                 }
@@ -464,6 +562,54 @@ impl App {
             (Some(id), _) => self.hover = Some((id, Instant::now())),
             (None, _) => self.hover = None,
         }
+    }
+
+    fn update_preview(&mut self) {
+        let playing = self.state.queue.current_track().map(|t| t.id.clone());
+        let Some(item) = self.hovered().filter(|h| Some(&h.key) != playing.as_ref()) else {
+            self.state.preview = None;
+            self.preview_hover = None;
+            return;
+        };
+        if self
+            .state
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.key == item.key)
+        {
+            return;
+        }
+        match &self.preview_hover {
+            Some((key, since)) if *key == item.key => {
+                if since.elapsed() < HOVER_DELAY {
+                    return;
+                }
+            }
+            _ => {
+                self.preview_hover = Some((item.key, Instant::now()));
+                return;
+            }
+        }
+        let cached = self
+            .preview_cache
+            .iter()
+            .find(|(key, _)| *key == item.key)
+            .map(|(_, img)| self.picker.new_resize_protocol(img.clone()));
+        if cached.is_none()
+            && let Some(url) = item.cover_url
+        {
+            let (http, key) = (self.http.clone(), item.key.clone());
+            self.spawn(async move {
+                let result = art::fetch(&http, &url).await.map_err(|e| e.to_string());
+                Msg::PreviewCover(key, result)
+            });
+        }
+        self.state.preview = Some(Preview {
+            key: item.key,
+            title: item.title,
+            subtitle: item.subtitle,
+            cover: cached,
+        });
     }
 
     fn load_extras(&mut self, track: &Track) {
@@ -488,8 +634,8 @@ impl App {
         }
     }
 
-    fn advance(&mut self, auto: bool) {
-        if let Some(i) = self.state.queue.next(auto) {
+    fn advance(&mut self, advance: Advance) {
+        if let Some(i) = self.state.queue.next(advance) {
             self.play_index(i);
         } else if let Some(seed) = self
             .state
@@ -498,7 +644,7 @@ impl App {
             .then(|| self.state.queue.current_track().cloned())
             .flatten()
         {
-            self.start_radio(seed, false);
+            self.start_radio(seed, RadioMode::Append);
         } else {
             self.stop();
         }
@@ -515,8 +661,8 @@ impl App {
     }
 
     fn stop(&mut self) {
-        if let Some(p) = &self.player {
-            p.stop();
+        if let Some(player) = &self.player {
+            player.stop();
         }
         let pb = &mut self.state.playback;
         pb.status = PlayStatus::Stopped;
@@ -529,7 +675,7 @@ impl App {
                 let i = self.state.queue.current.unwrap_or(0);
                 self.play_index(i);
             }
-            (_, Some(p)) => p.toggle_pause(),
+            (_, Some(player)) => player.toggle_pause(),
             _ => {}
         }
     }
@@ -585,11 +731,11 @@ impl App {
                     self.load_library();
                 }
             }
-            Err(e) => {
+            Err(error) => {
                 if let Some(popup) = &mut self.state.account {
                     popup.busy = false;
                 }
-                self.toast(ToastLevel::Error, format!("Login failed: {e}"));
+                self.toast(ToastLevel::Error, format!("Login failed: {error}"));
             }
         }
     }
@@ -612,43 +758,43 @@ impl App {
             let result = api.recommended(personal).await;
             Msg::Recommended(
                 result
-                    .map(|(l, t)| (l.to_owned(), t))
+                    .map(|(label, tracks)| (label.to_owned(), tracks))
                     .map_err(|e| e.to_string()),
             )
         });
     }
 
     fn load_library(&mut self) {
-        let lib = &mut self.state.library;
-        lib.items = None;
-        lib.list.select(None);
+        let library = &mut self.state.library;
+        library.items = None;
+        library.list.select(None);
         if self.state.auth != AuthStatus::LoggedIn {
-            lib.loading = false;
+            library.loading = false;
             return;
         }
-        lib.loading = true;
-        let (api, section) = (self.api.clone(), lib.section);
+        library.loading = true;
+        let (api, section) = (self.api.clone(), library.section);
         self.spawn(async move {
             let result = api.library(section).await;
             let expired = result.as_ref().err().is_some_and(api::is_auth_error);
             Msg::Library {
                 section,
-                result: result.map_err(|e| e.to_string()),
+                result: result.map_err(|error| error.to_string()),
                 expired,
             }
         });
     }
 
     fn on_library(&mut self, result: Result<SearchResults, String>, expired: bool) {
-        let lib = &mut self.state.library;
-        lib.loading = false;
+        let library = &mut self.state.library;
+        library.loading = false;
         match result {
             Ok(items) => {
-                lib.list.select((!items.is_empty()).then_some(0));
-                lib.items = Some(items);
+                library.list.select((!items.is_empty()).then_some(0));
+                library.items = Some(items);
             }
             Err(_) if expired => self.expire(),
-            Err(e) => self.toast(ToastLevel::Error, format!("Library failed: {e}")),
+            Err(error) => self.toast(ToastLevel::Error, format!("Library failed: {error}")),
         }
     }
 }

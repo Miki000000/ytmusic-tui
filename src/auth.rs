@@ -1,5 +1,5 @@
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use color_eyre::Result;
@@ -8,6 +8,8 @@ use tokio::process::Command;
 
 use crate::api::Api;
 
+const NETSCAPE_FIELDS: usize = 7;
+const NETSCAPE_NAME_FIELD: usize = 5;
 const NETSCAPE_HEADER: &str = "# Netscape HTTP Cookie File\n";
 
 fn runtime_dir() -> PathBuf {
@@ -20,7 +22,10 @@ fn stored_path() -> Option<PathBuf> {
 
 fn write_private(path: &Path, text: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
     }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -40,9 +45,13 @@ fn fields(line: &str) -> Vec<&str> {
 fn youtube_only(netscape: &str) -> String {
     let mut out = String::from(NETSCAPE_HEADER);
     for line in netscape.lines() {
-        let f = fields(line);
-        let domain = f.first().map_or("", |d| d.trim_start_matches("#HttpOnly_"));
-        if f.len() >= 7 && domain.trim_start_matches('.').ends_with("youtube.com") {
+        let columns = fields(line);
+        let domain = columns
+            .first()
+            .map_or("", |d| d.trim_start_matches("#HttpOnly_"));
+        if columns.len() >= NETSCAPE_FIELDS
+            && domain.trim_start_matches('.').ends_with("youtube.com")
+        {
             out.push_str(line);
             out.push('\n');
         }
@@ -53,7 +62,7 @@ fn youtube_only(netscape: &str) -> String {
 fn has_sapisid(netscape: &str) -> bool {
     netscape
         .lines()
-        .any(|l| fields(l).get(5) == Some(&"SAPISID"))
+        .any(|l| fields(l).get(NETSCAPE_NAME_FIELD) == Some(&"SAPISID"))
 }
 
 pub fn load() -> Option<String> {
@@ -83,12 +92,13 @@ fn take_extracted(path: &Path) -> Result<String> {
 
 /// `browser` is passed to yt-dlp as is, so `firefox:/path/to/profile` selects a profile.
 pub async fn extract(browser: &str) -> Result<String> {
-    let tmp = runtime_dir().join(format!("ytmusic-tui-{}-extract.txt", std::process::id()));
+    let scratch = runtime_dir().join(format!("ytmusic-tui-{}-extract.txt", std::process::id()));
     // Seed the header because yt-dlp refuses a cookie file that is empty or lacks it.
-    write_private(&tmp, NETSCAPE_HEADER)?;
+    let seed = scratch.clone();
+    tokio::task::spawn_blocking(move || write_private(&seed, NETSCAPE_HEADER)).await??;
     let output = Command::new("yt-dlp")
         .args(["--cookies-from-browser", browser, "--cookies"])
-        .arg(&tmp)
+        .arg(&scratch)
         .args([
             "--skip-download",
             "--no-warnings",
@@ -98,7 +108,7 @@ pub async fn extract(browser: &str) -> Result<String> {
         .output()
         .await
         .map_err(|e| eyre!("could not run yt-dlp: {e}"))?;
-    let text = take_extracted(&tmp)?;
+    let text = tokio::task::spawn_blocking(move || take_extracted(&scratch)).await??;
     if has_sapisid(&text) {
         return Ok(youtube_only(&text));
     }
@@ -118,7 +128,7 @@ pub async fn login(api: &Api, netscape: &str) -> Result<()> {
         bail!("the cookies have no signed-in YouTube session (SAPISID missing)");
     }
     api.authenticate(&text).await?;
-    store(&text)
+    tokio::task::spawn_blocking(move || store(&text)).await?
 }
 
 fn read_cookie_file(path: &str) -> Result<String> {
@@ -135,21 +145,28 @@ pub async fn cli(args: &[String]) -> Result<bool> {
         "login" => {
             let netscape = match (args.get(1).map(String::as_str), args.get(2)) {
                 (Some("--browser"), Some(browser)) => {
-                    extract(&crate::browsers::resolve(browser)).await?
+                    let browser = browser.clone();
+                    let resolved =
+                        tokio::task::spawn_blocking(move || crate::browsers::resolve(&browser))
+                            .await?;
+                    extract(&resolved).await?
                 }
-                (Some("--cookies"), Some(file)) => read_cookie_file(file)?,
+                (Some("--cookies"), Some(file)) => {
+                    let file = file.clone();
+                    tokio::task::spawn_blocking(move || read_cookie_file(&file)).await??
+                }
                 _ => bail!("usage: ytmusic-tui login --browser <name> | --cookies <file>"),
             };
             login(&api, &netscape).await?;
             let liked = api.library(crate::state::LibrarySection::Liked).await;
             match liked {
                 Ok(items) => println!("Logged in ({} liked songs)", items.len()),
-                Err(e) => println!("Logged in, but the library could not be read: {e}"),
+                Err(error) => println!("Logged in, but the library could not be read: {error}"),
             }
         }
         "logout" => {
             api.deauthenticate().await;
-            forget();
+            tokio::task::spawn_blocking(forget).await?;
             println!("Logged out");
         }
         other => bail!("unknown command `{other}` (expected login or logout)"),

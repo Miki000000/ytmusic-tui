@@ -5,6 +5,12 @@ use ratatui_image::protocol::StatefulProtocol;
 
 use crate::model::{CookieSource, SearchKind, SearchResults, Track};
 
+const DEFAULT_VOLUME: u8 = 80;
+const RNG_SEED_MASK: u64 = 0x9E37_79B9_0000_0001;
+const XORSHIFT_LEFT_A: u32 = 13;
+const XORSHIFT_RIGHT: u32 = 7;
+const XORSHIFT_LEFT_B: u32 = 17;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum View {
     #[default]
@@ -107,6 +113,12 @@ pub enum Repeat {
     One,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Advance {
+    Manual,
+    Auto,
+}
+
 #[derive(Debug, Default)]
 pub struct QueueState {
     pub tracks: Vec<Track>,
@@ -146,34 +158,34 @@ impl QueueState {
         }
     }
 
-    fn rand(&mut self, n: usize) -> usize {
+    fn rand(&mut self, bound: usize) -> usize {
         if self.rng == 0 {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(1, |d| d.subsec_nanos());
-            self.rng = u64::from(nanos) | 0x9E37_79B9_0000_0001;
+            self.rng = u64::from(nanos) | RNG_SEED_MASK;
         }
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        usize::try_from(self.rng % u64::try_from(n).unwrap_or(1)).unwrap_or(0)
+        self.rng ^= self.rng << XORSHIFT_LEFT_A;
+        self.rng ^= self.rng >> XORSHIFT_RIGHT;
+        self.rng ^= self.rng << XORSHIFT_LEFT_B;
+        usize::try_from(self.rng % u64::try_from(bound).unwrap_or(1)).unwrap_or(0)
     }
 
-    pub fn next(&mut self, auto: bool) -> Option<usize> {
+    pub fn next(&mut self, advance: Advance) -> Option<usize> {
         let len = self.tracks.len();
         if len == 0 {
             return None;
         }
-        if auto && self.repeat == Repeat::One {
+        if advance == Advance::Auto && self.repeat == Repeat::One {
             return self.current.or(Some(0));
         }
         if self.shuffle {
-            if let Some(u) = self
+            if let Some(promised) = self
                 .upcoming
                 .take()
-                .filter(|u| *u < len && !self.history.contains(u))
+                .filter(|promised| *promised < len && !self.history.contains(promised))
             {
-                return Some(u);
+                return Some(promised);
             }
             let mut pool: Vec<usize> = (0..len).filter(|i| !self.history.contains(i)).collect();
             if pool.is_empty() {
@@ -184,18 +196,18 @@ impl QueueState {
                     .filter(|&i| Some(i) != self.current || len == 1)
                     .collect();
             }
-            let k = self.rand(pool.len());
-            return pool.get(k).copied();
+            let pick = self.rand(pool.len());
+            return pool.get(pick).copied();
         }
         match self.current {
-            Some(c) if c + 1 < len => Some(c + 1),
+            Some(current) if current + 1 < len => Some(current + 1),
             Some(_) => (self.repeat != Repeat::Off).then_some(0),
             None => Some(0),
         }
     }
 
     pub fn peek_next(&mut self) -> Option<usize> {
-        let next = self.next(true);
+        let next = self.next(Advance::Auto);
         self.upcoming = next.filter(|_| self.shuffle);
         next
     }
@@ -208,7 +220,7 @@ impl QueueState {
         }
         match self.current {
             _ if len == 0 => None,
-            Some(c) if c > 0 => Some(c - 1),
+            Some(current) if current > 0 => Some(current - 1),
             Some(_) if self.repeat != Repeat::Off => Some(len - 1),
             _ => Some(0),
         }
@@ -221,8 +233,8 @@ impl QueueState {
         drop(self.tracks.remove(i));
         let was_current = self.current == Some(i);
         self.current = match self.current {
-            Some(c) if c == i => None,
-            Some(c) if c > i => Some(c - 1),
+            Some(current) if current == i => None,
+            Some(current) if current > i => Some(current - 1),
             other => other,
         };
         self.reset_history();
@@ -268,7 +280,7 @@ impl Default for Playback {
             status: PlayStatus::default(),
             position: Duration::ZERO,
             duration: Duration::ZERO,
-            volume: 80,
+            volume: DEFAULT_VOLUME,
         }
     }
 }
@@ -294,6 +306,13 @@ pub struct Toast {
     pub since: Instant,
 }
 
+pub struct Preview {
+    pub key: String,
+    pub title: String,
+    pub subtitle: String,
+    pub cover: Option<StatefulProtocol>,
+}
+
 #[derive(Default)]
 pub struct State {
     pub view: View,
@@ -307,6 +326,7 @@ pub struct State {
     pub auth: AuthStatus,
     pub account: Option<AccountPopup>,
     pub cover: Option<StatefulProtocol>,
+    pub preview: Option<Preview>,
     pub spectrum: Vec<f32>,
     pub spectrum_live: bool,
     pub toast: Option<Toast>,
@@ -315,8 +335,9 @@ pub struct State {
 }
 
 impl std::fmt::Debug for State {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("State")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("State")
             .field("view", &self.view)
             .field("search", &self.search)
             .field("queue", &self.queue)
@@ -329,8 +350,8 @@ impl std::fmt::Debug for State {
 mod tests {
     use super::*;
 
-    fn queue(n: usize) -> QueueState {
-        let tracks = (0..n)
+    fn queue_of(len: usize) -> QueueState {
+        let tracks = (0..len)
             .map(|i| Track {
                 id: i.to_string(),
                 title: String::new(),
@@ -340,44 +361,47 @@ mod tests {
                 cover_url: None,
             })
             .collect();
-        let mut q = QueueState {
+        let mut queue = QueueState {
             tracks,
             ..QueueState::default()
         };
-        q.set_current(0);
-        q
+        queue.set_current(0);
+        queue
     }
 
     #[test]
     fn sequential_next_prev_and_repeat() {
-        let mut q = queue(3);
-        assert_eq!(q.next(true), Some(1));
-        q.set_current(2);
-        assert_eq!(q.next(true), None);
-        q.repeat = Repeat::All;
-        assert_eq!(q.next(true), Some(0));
-        q.repeat = Repeat::One;
-        assert_eq!(q.next(true), Some(2));
-        assert_eq!(q.next(false), Some(0));
-        assert_eq!(q.prev(), Some(1));
+        let mut queue = queue_of(3);
+        assert_eq!(queue.next(Advance::Auto), Some(1));
+        queue.set_current(2);
+        assert_eq!(queue.next(Advance::Auto), None);
+        queue.repeat = Repeat::All;
+        assert_eq!(queue.next(Advance::Auto), Some(0));
+        queue.repeat = Repeat::One;
+        assert_eq!(queue.next(Advance::Auto), Some(2));
+        assert_eq!(queue.next(Advance::Manual), Some(0));
+        assert_eq!(queue.prev(), Some(1));
     }
 
     #[test]
     fn shuffle_visits_each_track_once_then_ends() {
-        let mut q = queue(4);
-        q.shuffle = true;
-        q.reset_history();
+        let mut queue = queue_of(4);
+        queue.shuffle = true;
+        queue.reset_history();
         let mut seen = vec![0];
-        while let Some(i) = q.next(true) {
+        while let Some(i) = queue.next(Advance::Auto) {
             assert!(!seen.contains(&i), "track {i} repeated");
-            q.set_current(i);
+            queue.set_current(i);
             seen.push(i);
         }
         assert_eq!(seen.len(), 4, "every track visited");
         let last = seen.get(2).copied().unwrap_or_default();
-        assert_eq!(q.prev(), Some(last), "prev walks shuffle history");
-        q.repeat = Repeat::All;
-        q.set_current(last);
-        assert!(q.next(true).is_some(), "repeat-all keeps going");
+        assert_eq!(queue.prev(), Some(last), "prev walks shuffle history");
+        queue.repeat = Repeat::All;
+        queue.set_current(last);
+        assert!(
+            queue.next(Advance::Auto).is_some(),
+            "repeat-all keeps going"
+        );
     }
 }

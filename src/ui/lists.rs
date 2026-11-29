@@ -10,9 +10,13 @@ use ratatui::widgets::{
 use super::theme::{
     self, BASE, EQ, GREEN, MAUVE, OVERLAY, PEACH, SUBTEXT, SURFACE, TEXT, bold, dim, fg,
 };
-use super::{Icon, empty_state, pane};
+use super::{Border, Icon, empty_state, pane};
 use crate::model::{Album, Artist, Playlist, SearchKind, SearchResults, Track};
 use crate::state::{AuthStatus, LibrarySection, State, View};
+
+const PROMPT_WIDTH: u16 = 3;
+const ARTIST_COLUMN_MIN_WIDTH: u16 = 44;
+const ALBUM_COLUMN_MIN_WIDTH: u16 = 76;
 
 pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     match state.view {
@@ -44,13 +48,13 @@ fn search(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
 }
 
 fn search_box(frame: &mut Frame<'_>, area: Rect, state: &State) {
-    let s = &state.search;
-    let border = if s.editing { MAUVE } else { OVERLAY };
+    let search = &state.search;
+    let border = if search.editing { MAUVE } else { OVERLAY };
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(fg(border))
         .title(Line::styled(" Search ", bold(MAUVE)));
-    if s.loading {
+    if search.loading {
         block = block.title_top(
             Line::styled(
                 format!(" {} searching ", theme::spinner(state.tick)),
@@ -61,19 +65,19 @@ fn search_box(frame: &mut Frame<'_>, area: Rect, state: &State) {
     }
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let avail = inner.width.saturating_sub(3);
-    let before: String = s.input.chars().take(s.cursor).collect();
+    let avail = inner.width.saturating_sub(PROMPT_WIDTH);
+    let before: String = search.input.chars().take(search.cursor).collect();
     let col = u16::try_from(Span::raw(before).width()).unwrap_or(u16::MAX);
     let scroll = col.saturating_sub(avail.saturating_sub(1));
-    let body = if s.input.is_empty() && !s.editing {
+    let body = if search.input.is_empty() && !search.editing {
         Span::styled("Search songs, albums, artists…  (press /)", dim())
     } else {
-        Span::styled(s.input.as_str(), fg(TEXT))
+        Span::styled(search.input.as_str(), fg(TEXT))
     };
-    let text_area = Rect::new(inner.x + 3, inner.y, avail, inner.height);
+    let text_area = Rect::new(inner.x + PROMPT_WIDTH, inner.y, avail, inner.height);
     frame.render_widget(Paragraph::new(Line::from(" ❯ ").style(bold(border))), inner);
     frame.render_widget(Paragraph::new(body).scroll((0, scroll)), text_area);
-    if s.editing {
+    if search.editing {
         frame.set_cursor_position(Position::new(text_area.x + col - scroll, text_area.y));
     }
 }
@@ -179,11 +183,11 @@ fn results_pane(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
             ),
             Icon::Notes,
         ),
-        Some(r) if r.is_empty() => {
+        Some(found) if found.is_empty() => {
             let hint = format!("Nothing found for “{}”", state.search.query);
             empty_state(frame, inner, tick, ("No results", &hint), Icon::Notes);
         }
-        Some(r) => results_table(frame, inner, list, r, (playing.as_deref(), tick)),
+        Some(found) => results_table(frame, inner, list, found, (playing.as_deref(), tick)),
     }
 }
 
@@ -195,17 +199,17 @@ fn results_table(
     (playing, tick): (Option<&str>, u64),
 ) {
     match results {
-        SearchResults::Songs(v) => {
-            let current = |_: usize, t: &Track| playing == Some(t.id.as_str());
+        SearchResults::Songs(songs) => {
+            let current = |_: usize, track: &Track| playing == Some(track.id.as_str());
             let marks = Marks {
                 tick,
                 current: &current,
             };
-            track_table(frame, area, list, v, &marks);
+            track_table(frame, area, list, songs, &marks);
         }
-        SearchResults::Albums(v) => albums(frame, area, list, v),
-        SearchResults::Artists(v) => artists(frame, area, list, v),
-        SearchResults::Playlists(v) => playlists(frame, area, list, v),
+        SearchResults::Albums(albums_found) => albums(frame, area, list, albums_found),
+        SearchResults::Artists(artists_found) => artists(frame, area, list, artists_found),
+        SearchResults::Playlists(lists_found) => playlists(frame, area, list, lists_found),
     }
 }
 
@@ -228,7 +232,7 @@ fn library(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     } else {
         String::new()
     };
-    let block = pane(state.library.section.label(), &sub, true);
+    let block = pane(state.library.section.label(), &sub, Border::Bright);
     let content = block.inner(area);
     frame.render_widget(block, area);
     let [tabs_area, inner] =
@@ -240,14 +244,14 @@ fn library(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
         LibrarySection::ALL.into_iter().map(LibrarySection::label),
         active,
     );
-    if let (AuthStatus::LoggedIn, Some(r)) = (auth, &state.library.items)
-        && !r.is_empty()
+    if let (AuthStatus::LoggedIn, Some(found)) = (auth, &state.library.items)
+        && !found.is_empty()
     {
         results_table(
             frame,
             inner,
             &mut state.library.list,
-            r,
+            found,
             (playing.as_deref(), tick),
         );
     } else {
@@ -319,14 +323,14 @@ fn artists(frame: &mut Frame<'_>, area: Rect, list: &mut ListState, items: &[Art
         ("Subscribers", Constraint::Length(16)),
     ];
     let vis = Visible::new(area, list, items.len());
-    let rows = vis.slice(items).map(|(i, a)| {
-        let subs = a
+    let rows = vis.slice(items).map(|(i, artist)| {
+        let subs = artist
             .subscribers
             .map(|n| format!("{} subscribers", theme::fmt_count(n)))
             .unwrap_or_default();
         Row::new([
             index_cell(i),
-            Cell::from(Span::styled(a.name.clone(), fg(TEXT))),
+            Cell::from(Span::styled(artist.name.clone(), fg(TEXT))),
             Cell::from(Span::styled(subs, dim())),
         ])
     });
@@ -375,11 +379,11 @@ impl Visible {
         let rows = usize::from(area.height.saturating_sub(1));
         let sel = list.selected().map(|s| s.min(len.saturating_sub(1)));
         let mut start = list.offset().min(len.saturating_sub(rows));
-        if let Some(s) = sel {
-            if s < start {
-                start = s;
-            } else if rows > 0 && s >= start + rows {
-                start = s + 1 - rows;
+        if let Some(row) = sel {
+            if row < start {
+                start = row;
+            } else if rows > 0 && row >= start + rows {
+                start = row + 1 - rows;
             }
         }
         *list.offset_mut() = start;
@@ -444,8 +448,8 @@ fn track_table(
     tracks: &[Track],
     marks: &Marks<'_>,
 ) {
-    let artist = area.width >= 44;
-    let album = area.width >= 76;
+    let artist = area.width >= ARTIST_COLUMN_MIN_WIDTH;
+    let album = area.width >= ALBUM_COLUMN_MIN_WIDTH;
     let mut cols = vec![("", Constraint::Length(3)), ("Title", Constraint::Fill(4))];
     if artist {
         cols.push(("Artist", Constraint::Fill(3)));
@@ -455,23 +459,26 @@ fn track_table(
     }
     cols.push(("Time", Constraint::Length(6)));
     let vis = Visible::new(area, list, tracks.len());
-    let rows = vis.slice(tracks).map(|(i, t)| {
-        let now = (marks.current)(i, t);
+    let rows = vis.slice(tracks).map(|(i, track)| {
+        let now = (marks.current)(i, track);
         let marker = if now {
-            Cell::from(Span::styled(theme::cycle(&EQ, marks.tick, 3), fg(GREEN)))
+            Cell::from(Span::styled(
+                theme::cycle(&EQ, marks.tick, theme::EQ_TICKS_PER_FRAME),
+                fg(GREEN),
+            ))
         } else {
             index_cell(i)
         };
         let title = if now { bold(GREEN) } else { fg(TEXT) };
-        let mut cells = vec![marker, Cell::from(Span::styled(t.title.clone(), title))];
+        let mut cells = vec![marker, Cell::from(Span::styled(track.title.clone(), title))];
         if artist {
-            cells.push(Cell::from(Span::styled(t.artists.clone(), fg(SUBTEXT))));
+            cells.push(Cell::from(Span::styled(track.artists.clone(), fg(SUBTEXT))));
         }
         if album {
-            let name = t.album.clone().unwrap_or_default();
+            let name = track.album.clone().unwrap_or_default();
             cells.push(Cell::from(Span::styled(name, dim())));
         }
-        let time = t.duration.map(theme::fmt_time).unwrap_or_default();
+        let time = track.duration.map(theme::fmt_time).unwrap_or_default();
         cells.push(Cell::from(Line::styled(time, dim()).right_aligned()));
         Row::new(cells)
     });
@@ -486,7 +493,7 @@ fn browse(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     } else {
         format!("{} tracks", state.browse.tracks.len())
     };
-    let block = pane(&state.browse.title, &sub, true);
+    let block = pane(&state.browse.title, &sub, Border::Bright);
     let inner = block.inner(area).inner(Margin::new(1, 0));
     frame.render_widget(block, area);
     let [head, body] = Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(inner);
@@ -531,7 +538,7 @@ fn queue(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
             theme::fmt_time(total)
         )
     };
-    let block = pane("Queue", &sub, true);
+    let block = pane("Queue", &sub, Border::Bright);
     let inner = block.inner(area).inner(Margin::new(1, 0));
     frame.render_widget(block, area);
     if state.queue.tracks.is_empty() {
@@ -565,7 +572,7 @@ fn queue(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
 fn lyrics(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     let tick = state.tick;
     let title = state.queue.current_track().map_or("", |t| t.title.as_str());
-    let block = pane("Lyrics", title, true);
+    let block = pane("Lyrics", title, Border::Bright);
     let inner = block.inner(area).inner(Margin::new(2, 1));
     frame.render_widget(block, area);
     if state.lyrics.loading {

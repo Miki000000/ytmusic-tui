@@ -91,4 +91,4 @@ A pre-commit hook (`.githooks/pre-commit`, enabled automatically by `nix develop
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

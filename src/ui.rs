@@ -18,6 +18,20 @@ use crate::state::{AuthStatus, PlayStatus, State, ToastLevel, View};
 const MIN_WIDTH: u16 = 40;
 const MIN_HEIGHT: u16 = 10;
 const CARD_WIDTH: u16 = 34;
+const CARD_MIN_MAIN_WIDTH: u16 = 90;
+const ROOMY_WIDTH: u16 = 90;
+const HELP_WIDTH: u16 = 84;
+const VIZ_TALL_HEIGHT: u16 = 34;
+const VIZ_MEDIUM_HEIGHT: u16 = 26;
+const VIZ_SHORT_HEIGHT: u16 = 20;
+const VIZ_TALL_ROWS: u16 = 9;
+const VIZ_MEDIUM_ROWS: u16 = 6;
+const VIZ_SHORT_ROWS: u16 = 4;
+const EQ_BARS: u64 = 4;
+const TOAST_FADE: std::time::Duration = std::time::Duration::from_millis(600);
+const TOAST_PADDING: usize = 4;
+const TOAST_BOTTOM_MARGIN: u16 = 6;
+const TOAST_HEIGHT: u16 = 3;
 
 pub fn draw(frame: &mut Frame<'_>, state: &mut State) {
     let area = frame.area();
@@ -36,9 +50,9 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut State) {
         return;
     }
     let viz_h = match area.height {
-        34.. => 9,
-        26..34 => 6,
-        20..26 => 4,
+        VIZ_TALL_HEIGHT.. => VIZ_TALL_ROWS,
+        VIZ_MEDIUM_HEIGHT..VIZ_TALL_HEIGHT => VIZ_MEDIUM_ROWS,
+        VIZ_SHORT_HEIGHT..VIZ_MEDIUM_HEIGHT => VIZ_SHORT_ROWS,
         _ => 0,
     };
     let [header, main, viz, footer] = Layout::vertical([
@@ -50,7 +64,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut State) {
     .areas(area.inner(Margin::new(1, 0)));
 
     header_bar(frame, header, state);
-    if main.width >= 90 {
+    if main.width >= CARD_MIN_MAIN_WIDTH {
         let [list, card] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(CARD_WIDTH)]).areas(main);
         lists::draw(frame, list, state);
@@ -93,10 +107,10 @@ fn header_bar(frame: &mut Frame<'_>, area: Rect, state: &State) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 
     let mut right = Vec::new();
-    let roomy = area.width >= 90;
+    let roomy = area.width >= ROOMY_WIDTH;
     if roomy && state.playback.status == PlayStatus::Playing {
-        let bars: String = (0..4)
-            .map(|i| theme::cycle(&theme::EQ, state.tick + i * 2, 3))
+        let bars: String = (0..EQ_BARS)
+            .map(|i| theme::cycle(&theme::EQ, state.tick + i * 2, theme::EQ_TICKS_PER_FRAME))
             .collect();
         right.push(Span::styled(format!("{bars}  "), fg(GREEN)));
     }
@@ -122,29 +136,30 @@ fn account_status(state: &State) -> Span<'static> {
 }
 
 fn toast(frame: &mut Frame<'_>, area: Rect, state: &State) {
-    let Some(t) = &state.toast else { return };
-    let age = t.since.elapsed();
+    let Some(note) = &state.toast else { return };
+    let age = note.since.elapsed();
     if age >= theme::TOAST_TTL {
         return;
     }
-    let fade_start = theme::TOAST_TTL.saturating_sub(std::time::Duration::from_millis(600));
-    let fade = age.saturating_sub(fade_start).as_millis() * 1000 / 600;
-    let fade = u16::try_from(fade.min(1000)).unwrap_or(1000);
-    let base = if t.level == ToastLevel::Error {
+    let fade_start = theme::TOAST_TTL.saturating_sub(TOAST_FADE);
+    let fade = age.saturating_sub(fade_start).as_millis() * u128::from(theme::PERMILLE)
+        / TOAST_FADE.as_millis();
+    let fade = u16::try_from(fade.min(u128::from(theme::PERMILLE))).unwrap_or(theme::PERMILLE);
+    let base = if note.level == ToastLevel::Error {
         RED
     } else {
         SKY
     };
     let color = theme::mix(base, BASE, fade);
-    let text = Line::styled(t.text.as_str(), bold(theme::mix(TEXT, BASE, fade)));
-    let width = u16::try_from(text.width() + 4)
+    let text = Line::styled(note.text.as_str(), bold(theme::mix(TEXT, BASE, fade)));
+    let width = u16::try_from(text.width() + TOAST_PADDING)
         .unwrap_or(u16::MAX)
         .min(area.width);
     let rect = Rect::new(
         area.right().saturating_sub(width + 1),
-        area.bottom().saturating_sub(6),
+        area.bottom().saturating_sub(TOAST_BOTTOM_MARGIN),
         width,
-        3,
+        TOAST_HEIGHT,
     );
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -241,9 +256,9 @@ fn help_lines(groups: &[Group]) -> Vec<Line<'static>> {
 fn help(frame: &mut Frame<'_>, area: Rect) {
     let (left, right) = (help_lines(HELP_LEFT), help_lines(HELP_RIGHT));
     let tall = u16::try_from(left.len().max(right.len())).unwrap_or(u16::MAX);
-    let w = 84.min(area.width);
-    let h = (tall + 2).min(area.height);
-    let rect = area.centered(Constraint::Length(w), Constraint::Length(h));
+    let width = HELP_WIDTH.min(area.width);
+    let height = (tall + 2).min(area.height);
+    let rect = area.centered(Constraint::Length(width), Constraint::Length(height));
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(fg(PINK))
@@ -260,14 +275,30 @@ fn help(frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(Paragraph::new(right), rcol);
 }
 
-fn pane<'a>(title: &str, sub: &str, active: bool) -> Block<'a> {
+#[derive(Clone, Copy)]
+enum Border {
+    Bright,
+    Muted,
+}
+
+impl From<bool> for Border {
+    fn from(bright: bool) -> Self {
+        if bright { Self::Bright } else { Self::Muted }
+    }
+}
+
+fn pane<'a>(title: &str, sub: &str, border: impl Into<Border>) -> Block<'a> {
     let mut spans = vec![Span::styled(format!(" {title} "), bold(MAUVE))];
     if !sub.is_empty() {
         spans.push(Span::styled(format!("· {sub} "), dim()));
     }
+    let color = match border.into() {
+        Border::Bright => OVERLAY,
+        Border::Muted => SURFACE,
+    };
     Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(fg(if active { OVERLAY } else { SURFACE }))
+        .border_style(fg(color))
         .title(Line::from(spans))
 }
 

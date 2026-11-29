@@ -6,16 +6,24 @@ use ra_ap_syntax::{NodeOrToken, SyntaxElement, SyntaxKind, SyntaxNode, TextRange
 
 pub struct Expansion {
     pub root: SyntaxNode,
-    spans: Vec<(usize, usize, usize)>,
+    /// The outermost macro call in the linted file, so name resolution sees its scope.
+    pub anchor: SyntaxNode,
+    spans: Vec<CopiedSpan>,
     origin: usize,
+}
+
+struct CopiedSpan {
+    synthetic: usize,
+    source: usize,
+    len: usize,
 }
 
 impl Expansion {
     pub fn map(&self, offset: usize) -> usize {
         self.spans
             .iter()
-            .find(|(syn, _, len)| (*syn..syn + len).contains(&offset))
-            .map_or(self.origin, |(syn, src, _)| src + (offset - syn))
+            .find(|span| (span.synthetic..span.synthetic + span.len).contains(&offset))
+            .map_or(self.origin, |span| span.source + (offset - span.synthetic))
     }
 }
 
@@ -28,33 +36,33 @@ pub enum Body {
 /// `tokio::select!`/`futures::select!` arms become `(fut).await; if cond {} { handler };`, so the
 /// branch futures read as awaited; `join!` items become `(item).await;`; any other macro is
 /// tried as an array of expressions, which covers the `format!`/`assert!`/`vec!` families.
-pub fn expand(mac: &ast::MacroCall) -> Body {
+pub fn expand(mac: &ast::MacroCall, anchor: Option<&SyntaxNode>) -> Body {
     let name = mac
         .path()
-        .and_then(|p| p.segment())
-        .and_then(|s| s.name_ref())
-        .map(|n| n.text().to_owned())
+        .and_then(|path| path.segment())
+        .and_then(|segment| segment.name_ref())
+        .map(|name| name.text().to_owned())
         .unwrap_or_default();
-    let Some(tt) = mac.token_tree() else {
+    let Some(tree) = mac.token_tree() else {
         return Body::Opaque;
     };
-    let els = Elements::new(tt.syntax());
-    let origin = mac.syntax().text_range().start().into();
-    let mut b = Builder::new(tt.syntax(), origin);
-    let (ok, dsl) = match name.as_str() {
-        "select" | "select_biased" => (select(&els, &mut b), Some("select")),
-        "join" | "try_join" => (join(&els, &mut b), Some("join")),
+    let elements = Elements::new(tree.syntax());
+    let mut out = Builder::new(tree.syntax(), mac.syntax().text_range().start().into());
+    let (fits, dsl) = match name.as_str() {
+        "select" | "select_biased" => (select(&elements, &mut out), Some("select")),
+        "join" | "try_join" => (join(&elements, &mut out), Some("join")),
         _ => {
-            b.lit("[");
-            if let Some(r) = els.range(0, els.len()) {
-                b.copy(r);
+            out.lit("[");
+            if let Some(range) = elements.range(0, elements.len()) {
+                out.copy(range);
             }
-            b.lit("];");
+            out.lit("];");
             (true, None)
         }
     };
-    match (b.finish(ok), dsl) {
-        (Some(exp), _) => Body::Parsed(exp),
+    let anchor = anchor.cloned().unwrap_or_else(|| mac.syntax().clone());
+    match (out.finish(fits, anchor), dsl) {
+        (Some(expansion), _) => Body::Parsed(expansion),
         (None, Some(dsl)) => Body::Unanalyzable(dsl),
         (None, None) => Body::Opaque,
     }
@@ -65,15 +73,17 @@ pub fn expand(mac: &ast::MacroCall) -> Body {
 struct Elements(Vec<SyntaxElement>);
 
 impl Elements {
-    fn new(tt: &SyntaxNode) -> Self {
-        let els: Vec<SyntaxElement> = tt
+    fn new(tree: &SyntaxNode) -> Self {
+        let all: Vec<SyntaxElement> = tree
             .children_with_tokens()
-            .filter(|e| !matches!(e.kind(), SyntaxKind::WHITESPACE | SyntaxKind::COMMENT))
+            .filter(|element| {
+                !matches!(element.kind(), SyntaxKind::WHITESPACE | SyntaxKind::COMMENT)
+            })
             .collect();
-        let delim = |e: Option<&SyntaxElement>| {
-            e.is_some_and(|e| {
+        let delimiter = |element: Option<&SyntaxElement>| {
+            element.is_some_and(|element| {
                 matches!(
-                    e.kind(),
+                    element.kind(),
                     SyntaxKind::L_PAREN
                         | SyntaxKind::R_PAREN
                         | SyntaxKind::L_CURLY
@@ -83,53 +93,54 @@ impl Elements {
                 )
             })
         };
-        let start = usize::from(delim(els.first()));
-        let end = els.len() - usize::from(els.len() > start && delim(els.last()));
-        Self(els.get(start..end).map(<[_]>::to_vec).unwrap_or_default())
+        let start = usize::from(delimiter(all.first()));
+        let end = all.len() - usize::from(all.len() > start && delimiter(all.last()));
+        Self(all.get(start..end).map(<[_]>::to_vec).unwrap_or_default())
     }
 
     const fn len(&self) -> usize {
         self.0.len()
     }
 
-    fn text(&self, i: usize) -> Option<String> {
-        match self.0.get(i)? {
-            NodeOrToken::Token(t) => Some(t.text().to_owned()),
+    fn text(&self, index: usize) -> Option<String> {
+        match self.0.get(index)? {
+            NodeOrToken::Token(tok) => Some(tok.text().to_owned()),
             NodeOrToken::Node(_) => None,
         }
     }
 
-    fn is(&self, i: usize, s: &str) -> bool {
-        self.text(i).as_deref() == Some(s)
+    fn is(&self, index: usize, expected: &str) -> bool {
+        self.text(index).as_deref() == Some(expected)
     }
 
-    fn joint(&self, i: usize) -> bool {
-        match (self.0.get(i), self.0.get(i + 1)) {
-            (Some(a), Some(b)) => a.text_range().end() == b.text_range().start(),
+    fn joint(&self, index: usize) -> bool {
+        match (self.0.get(index), self.0.get(index + 1)) {
+            (Some(left), Some(right)) => left.text_range().end() == right.text_range().start(),
             _ => false,
         }
     }
 
-    fn fat_arrow(&self, i: usize) -> bool {
-        self.is(i, "=") && self.is(i + 1, ">") && self.joint(i)
+    fn fat_arrow(&self, index: usize) -> bool {
+        self.is(index, "=") && self.is(index + 1, ">") && self.joint(index)
     }
 
-    fn lone_eq(&self, i: usize) -> bool {
-        let glued_after = self.joint(i) && (self.is(i + 1, "=") || self.is(i + 1, ">"));
-        let glued_before = i.checked_sub(1).is_some_and(|p| {
-            self.joint(p)
+    fn lone_eq(&self, index: usize) -> bool {
+        let glued_after = self.joint(index) && (self.is(index + 1, "=") || self.is(index + 1, ">"));
+        let glued_before = index.checked_sub(1).is_some_and(|prev| {
+            self.joint(prev)
                 && ["=", "!", "<", ">", "+", "-", "*", "/", "%", "^", "&", "|"]
                     .iter()
-                    .any(|op| self.is(p, op))
+                    .any(|op| self.is(prev, op))
         });
-        self.is(i, "=") && !glued_after && !glued_before
+        self.is(index, "=") && !glued_after && !glued_before
     }
 
-    fn brace_group(&self, i: usize) -> bool {
-        self.0.get(i).is_some_and(|e| {
-            e.as_node()
+    fn brace_group(&self, index: usize) -> bool {
+        self.0.get(index).is_some_and(|element| {
+            element
+                .as_node()
                 .and_then(SyntaxNode::first_token)
-                .is_some_and(|t| t.kind() == SyntaxKind::L_CURLY)
+                .is_some_and(|tok| tok.kind() == SyntaxKind::L_CURLY)
         })
     }
 
@@ -140,72 +151,79 @@ impl Elements {
     }
 
     fn find(&self, from: usize, to: usize, pred: impl Fn(usize) -> bool) -> Option<usize> {
-        (from..to.min(self.len())).find(|&i| pred(i))
+        (from..to.min(self.len())).find(|&index| pred(index))
     }
 }
 
-fn skip_biased(els: &Elements) -> usize {
-    if els.is(0, "biased") && els.is(1, ";") {
+fn skip_biased(elements: &Elements) -> usize {
+    if elements.is(0, "biased") && elements.is(1, ";") {
         2
     } else {
         0
     }
 }
 
-fn select(els: &Elements, out: &mut Builder) -> bool {
-    let count = els.len();
-    let mut pos = skip_biased(els);
+fn select(elements: &Elements, out: &mut Builder) -> bool {
+    let count = elements.len();
+    let mut pos = skip_biased(elements);
     while pos < count {
-        let Some(sep) = els.find(pos, count, |at| els.fat_arrow(at) || els.lone_eq(at)) else {
+        let Some(arrow) = select_head(elements, pos, out) else {
             return false;
-        };
-        let arrow = if els.fat_arrow(sep) {
-            sep
-        } else {
-            let Some(arrow) = els.find(sep + 1, count, |at| els.fat_arrow(at)) else {
-                return false;
-            };
-            let guard = els.find(sep + 1, arrow, |at| els.is(at, ",") && els.is(at + 1, "if"));
-            let Some(fut) = els.range(sep + 1, guard.unwrap_or(arrow)) else {
-                return false;
-            };
-            out.lit("(");
-            out.copy(fut);
-            out.lit(").await;\n");
-            if let Some(guard) = guard {
-                let Some(cond) = els.range(guard + 2, arrow) else {
-                    return false;
-                };
-                out.lit("if ");
-                out.copy(cond);
-                out.lit(" {}\n");
-            }
-            arrow
         };
         let body = arrow + 2;
         // tokio and futures try `$handle:block` before `$handle:expr`, so a block ends the arm.
-        let end = if els.brace_group(body) {
+        let end = if elements.brace_group(body) {
             body + 1
         } else {
-            els.find(body, count, |at| els.is(at, ",")).unwrap_or(count)
+            elements
+                .find(body, count, |at| elements.is(at, ","))
+                .unwrap_or(count)
         };
-        let Some(handler) = els.range(body, end) else {
+        let Some(handler) = elements.range(body, end) else {
             return false;
         };
         out.lit("{ ");
         out.copy(handler);
         out.lit(" };\n");
-        pos = end + usize::from(els.is(end, ","));
+        pos = end + usize::from(elements.is(end, ","));
     }
     true
 }
 
-fn join(els: &Elements, out: &mut Builder) -> bool {
-    let count = els.len();
-    let mut pos = skip_biased(els);
+/// Emits the arm's future and guard; returns the index of its `=>`.
+fn select_head(elements: &Elements, pos: usize, out: &mut Builder) -> Option<usize> {
+    let count = elements.len();
+    let sep = elements.find(pos, count, |at| {
+        elements.fat_arrow(at) || elements.lone_eq(at)
+    })?;
+    if elements.fat_arrow(sep) {
+        return Some(sep);
+    }
+    let arrow = elements.find(sep + 1, count, |at| elements.fat_arrow(at))?;
+    let guard = elements.find(sep + 1, arrow, |at| {
+        elements.is(at, ",") && elements.is(at + 1, "if")
+    });
+    let fut = elements.range(sep + 1, guard.unwrap_or(arrow))?;
+    out.lit("(");
+    out.copy(fut);
+    out.lit(").await;\n");
+    if let Some(guard) = guard {
+        let cond = elements.range(guard + 2, arrow)?;
+        out.lit("if ");
+        out.copy(cond);
+        out.lit(" {}\n");
+    }
+    Some(arrow)
+}
+
+fn join(elements: &Elements, out: &mut Builder) -> bool {
+    let count = elements.len();
+    let mut pos = skip_biased(elements);
     while pos < count {
-        let end = els.find(pos, count, |at| els.is(at, ",")).unwrap_or(count);
-        if let Some(item) = els.range(pos, end) {
+        let end = elements
+            .find(pos, count, |at| elements.is(at, ","))
+            .unwrap_or(count);
+        if let Some(item) = elements.range(pos, end) {
             out.lit("(");
             out.copy(item);
             out.lit(").await;\n");
@@ -220,38 +238,45 @@ struct Builder {
     source_base: usize,
     origin: usize,
     text: String,
-    spans: Vec<(usize, usize, usize)>,
+    spans: Vec<CopiedSpan>,
 }
 
 impl Builder {
-    fn new(tt: &SyntaxNode, origin: usize) -> Self {
+    fn new(tree: &SyntaxNode, origin: usize) -> Self {
         Self {
-            source: tt.text().to_string(),
-            source_base: tt.text_range().start().into(),
+            source: tree.text().to_string(),
+            source_base: tree.text_range().start().into(),
             origin,
             text: "async fn _expansion() {\n".to_owned(),
             spans: Vec::new(),
         }
     }
 
-    fn lit(&mut self, s: &str) {
-        self.text.push_str(s);
+    fn lit(&mut self, text: &str) {
+        self.text.push_str(text);
     }
 
-    fn copy(&mut self, r: TextRange) {
-        let (start, end) = (usize::from(r.start()), usize::from(r.end()));
-        let rel = start - self.source_base..end - self.source_base;
-        if let Some(s) = self.source.get(rel) {
-            self.spans.push((self.text.len(), start, s.len()));
-            self.text.push_str(s);
+    fn copy(&mut self, range: TextRange) {
+        let (start, end) = (usize::from(range.start()), usize::from(range.end()));
+        if let Some(copied) = self
+            .source
+            .get(start - self.source_base..end - self.source_base)
+        {
+            self.spans.push(CopiedSpan {
+                synthetic: self.text.len(),
+                source: start,
+                len: copied.len(),
+            });
+            self.text.push_str(copied);
         }
     }
 
-    fn finish(mut self, ok: bool) -> Option<Expansion> {
+    fn finish(mut self, fits: bool, anchor: SyntaxNode) -> Option<Expansion> {
         self.text.push_str("\n}\n");
         let file = ra_ap_syntax::SourceFile::parse(&self.text, ra_ap_syntax::Edition::Edition2024);
-        (ok && file.errors().is_empty()).then(|| Expansion {
+        (fits && file.errors().is_empty()).then(|| Expansion {
             root: file.syntax_node(),
+            anchor,
             spans: self.spans,
             origin: self.origin,
         })
@@ -260,13 +285,14 @@ impl Builder {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Body, ast, expand};
+    use ra_ap_syntax::ast::AstNode as _;
 
     fn expanded(src: &str) -> Option<String> {
         let root = crate::lint::parse(src);
         let mac = root.descendants().find_map(ast::MacroCall::cast)?;
-        match expand(&mac) {
-            Body::Parsed(e) => Some(e.root.text().to_string()),
+        match expand(&mac, None) {
+            Body::Parsed(expansion) => Some(expansion.root.text().to_string()),
             Body::Opaque | Body::Unanalyzable(_) => None,
         }
     }
@@ -285,21 +311,25 @@ mod tests {
     fn offsets_map_back_to_the_source() {
         let src = "async fn f() { join!(a(), b()); }";
         let root = crate::lint::parse(src);
-        let at = root
-            .descendants()
-            .find_map(ast::MacroCall::cast)
-            .and_then(|mac| match expand(&mac) {
-                Body::Parsed(exp) => {
-                    let call = exp
-                        .root
-                        .descendants()
-                        .filter_map(ast::CallExpr::cast)
-                        .last()?;
-                    Some(exp.map(call.syntax().text_range().start().into()))
-                }
-                Body::Opaque | Body::Unanalyzable(_) => None,
-            });
-        assert_eq!(at, src.find("b()"), "b() maps back to its source offset");
+        let mapped =
+            root.descendants()
+                .find_map(ast::MacroCall::cast)
+                .and_then(|mac| match expand(&mac, None) {
+                    Body::Parsed(expansion) => {
+                        let call = expansion
+                            .root
+                            .descendants()
+                            .filter_map(ast::CallExpr::cast)
+                            .last()?;
+                        Some(expansion.map(call.syntax().text_range().start().into()))
+                    }
+                    Body::Opaque | Body::Unanalyzable(_) => None,
+                });
+        assert_eq!(
+            mapped,
+            src.find("b()"),
+            "b() maps back to its source offset"
+        );
     }
 
     #[test]

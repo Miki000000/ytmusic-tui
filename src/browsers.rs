@@ -41,8 +41,10 @@ fn parse_ini(text: &str) -> Vec<Section> {
                 name: name.to_owned(),
                 entries: Vec::new(),
             });
-        } else if let (Some((k, v)), Some(section)) = (line.split_once('='), sections.last_mut()) {
-            section.entries.push((k.to_owned(), v.to_owned()));
+        } else if let (Some((key, value)), Some(section)) =
+            (line.split_once('='), sections.last_mut())
+        {
+            section.entries.push((key.to_owned(), value.to_owned()));
         }
     }
     sections
@@ -65,15 +67,16 @@ fn firefox_profiles(root: &Path) -> Vec<(String, PathBuf)> {
     let mut profiles: Vec<(bool, String, PathBuf)> = sections
         .iter()
         .filter(|s| s.name.starts_with("Profile"))
-        .filter_map(|s| {
-            let path = s.get("Path")?;
-            let dir = if s.get("IsRelative") == Some("0") {
+        .filter_map(|section| {
+            let path = section.get("Path")?;
+            let dir = if section.get("IsRelative") == Some("0") {
                 PathBuf::from(path)
             } else {
                 root.join(path)
             };
-            let is_default = s.get("Default") == Some("1") || installed_defaults.contains(&path);
-            let name = s.get("Name").unwrap_or(path).to_owned();
+            let is_default =
+                section.get("Default") == Some("1") || installed_defaults.contains(&path);
+            let name = section.get("Name").unwrap_or(path).to_owned();
             dir.join("cookies.sqlite")
                 .exists()
                 .then_some((is_default, name, dir))
@@ -135,15 +138,15 @@ mod tests {
     #[test]
     fn parses_profile_sections() {
         let ini = "[Profile0]\nName=Default Profile\nIsRelative=1\nPath=abc.Default\nDefault=1\n\n[General]\nVersion=2\n";
-        let s = parse_ini(ini);
-        assert_eq!(s.len(), 2, "two sections expected");
+        let sections = parse_ini(ini);
+        assert_eq!(sections.len(), 2, "two sections expected");
         assert_eq!(
-            s.first().and_then(|p| p.get("Path")),
+            sections.first().and_then(|p| p.get("Path")),
             Some("abc.Default"),
             "first profile path"
         );
         assert_eq!(
-            s.get(1).map(|p| p.name.as_str()),
+            sections.get(1).map(|p| p.name.as_str()),
             Some("General"),
             "second section name"
         );

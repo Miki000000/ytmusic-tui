@@ -1,61 +1,114 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ra_ap_syntax::ast::{self, AstNode as _, HasName as _, PathSegmentKind};
-use ra_ap_syntax::{SyntaxNode, TextSize};
+use ra_ap_syntax::{SyntaxKind, SyntaxNode, TextSize};
+
+/// Globs over these modules hide which blocking function a bare name is.
+const OPAQUE_GLOBS: [&[&str]; 7] = [
+    &["std", "fs"],
+    &["std", "io"],
+    &["std", "io", "prelude"],
+    &["std", "thread"],
+    &["std", "net"],
+    &["std", "process"],
+    &["std", "sync"],
+];
+
+/// Imports of one `use`-bearing scope (file, inline `mod`, or block).
+type Scope = BTreeMap<String, Option<Vec<String>>>;
+
+type NamedImport = (String, Vec<String>);
 
 pub struct Uses {
-    /// `None` for a name imported from two paths, since picking either could misreport.
-    names: BTreeMap<String, Option<Vec<String>>>,
+    /// `None` for a name imported twice in one scope, since picking either could misreport.
+    scopes: HashMap<SyntaxNode, Scope>,
     pub leaves: Vec<(TextSize, Vec<String>)>,
 }
 
 impl Uses {
     pub fn new(root: &SyntaxNode) -> Self {
         let mut leaves = Vec::new();
-        let mut pairs = Vec::new();
-        for tree in root
-            .descendants()
-            .filter_map(ast::Use::cast)
-            .filter_map(|u| u.use_tree())
-        {
-            collect(&tree, &[], &mut leaves, &mut pairs);
+        let mut by_scope: BTreeMap<usize, (SyntaxNode, Vec<NamedImport>)> = BTreeMap::new();
+        for item in root.descendants().filter_map(ast::Use::cast) {
+            let (Some(tree), Some(scope)) = (item.use_tree(), item.syntax().parent()) else {
+                continue;
+            };
+            let entry = by_scope
+                .entry(scope.text_range().start().into())
+                .or_insert_with(|| (scope, Vec::new()));
+            collect(&tree, &[], &mut leaves, &mut entry.1);
         }
-        pairs.sort();
-        let names = pairs
-            .chunk_by(|a, b| a.0 == b.0)
-            .filter_map(|group| {
-                let (name, path) = group.first()?;
-                let unique = group.iter().all(|(_, p)| p == path);
-                Some((name.clone(), unique.then(|| path.clone())))
+        let scopes = by_scope
+            .into_values()
+            .map(|(scope, mut pairs)| {
+                pairs.sort();
+                (scope, dedupe(&pairs))
             })
             .collect();
-        Self { names, leaves }
+        Self { scopes, leaves }
     }
 
-    pub fn resolve(&self, path: &ast::Path) -> Option<Vec<String>> {
+    /// `anchor` is a node of the linted file where `path` is written; macro expansions pass
+    /// the macro call, so their paths see the imports in scope at the call.
+    pub fn resolve_at(&self, path: &ast::Path, anchor: Option<&SyntaxNode>) -> Option<Vec<String>> {
         let segs = segments(path)?;
         let (first, rest) = segs.split_first()?;
-        let mut full = match self.names.get(first) {
-            Some(Some(p)) => p.clone(),
-            Some(None) => return None,
-            None => vec![first.clone()],
-        };
+        let start = anchor.cloned().unwrap_or_else(|| path.syntax().clone());
+        let mut full = vec![first.clone()];
+        for scope in start.ancestors() {
+            if let Some(found) = self.scopes.get(&scope).and_then(|names| names.get(first)) {
+                full = found.clone()?;
+                break;
+            }
+            // Items of an inline `mod` do not inherit the parent's imports, so the walk stops here.
+            if scope.kind() == SyntaxKind::MODULE {
+                break;
+            }
+        }
         full.extend(rest.iter().cloned());
         Some(full)
     }
 
-    pub fn resolve_expr(&self, expr: &ast::Expr) -> Option<Vec<String>> {
-        let ast::Expr::PathExpr(p) = expr else {
+    pub fn resolve(&self, path: &ast::Path) -> Option<Vec<String>> {
+        self.resolve_at(path, None)
+    }
+
+    pub fn resolve_expr_at(
+        &self,
+        expr: &ast::Expr,
+        anchor: Option<&SyntaxNode>,
+    ) -> Option<Vec<String>> {
+        let ast::Expr::PathExpr(path_expr) = expr else {
             return None;
         };
-        self.resolve(&p.path()?)
+        self.resolve_at(&path_expr.path()?, anchor)
     }
+
+    /// Glob imports whose names may shadow blocking std functions.
+    pub fn opaque_globs(&self) -> impl Iterator<Item = (TextSize, String)> + '_ {
+        self.leaves.iter().filter_map(|(offset, full)| {
+            let (star, module) = full.split_last()?;
+            let opaque = star == "*" && OPAQUE_GLOBS.iter().any(|glob| *glob == module);
+            opaque.then(|| (*offset, module.join("::")))
+        })
+    }
+}
+
+fn dedupe(pairs: &[(String, Vec<String>)]) -> Scope {
+    pairs
+        .chunk_by(|left, right| left.0 == right.0)
+        .filter_map(|group| {
+            let (name, path) = group.first()?;
+            let unique = group.iter().all(|(_, other)| other == path);
+            Some((name.clone(), unique.then(|| path.clone())))
+        })
+        .collect()
 }
 
 pub fn segments(path: &ast::Path) -> Option<Vec<String>> {
     path.segments()
-        .map(|s| match s.kind()? {
-            PathSegmentKind::Name(n) => Some(n.text().to_owned()),
+        .map(|segment| match segment.kind()? {
+            PathSegmentKind::Name(name) => Some(name.text().to_owned()),
             PathSegmentKind::CrateKw => Some("crate".to_owned()),
             PathSegmentKind::SelfKw => Some("self".to_owned()),
             PathSegmentKind::SuperKw => Some("super".to_owned()),
@@ -65,13 +118,11 @@ pub fn segments(path: &ast::Path) -> Option<Vec<String>> {
         .collect()
 }
 
-type Named = Vec<(String, Vec<String>)>;
-
 fn collect(
     tree: &ast::UseTree,
     prefix: &[String],
     leaves: &mut Vec<(TextSize, Vec<String>)>,
-    named: &mut Named,
+    named: &mut Vec<(String, Vec<String>)>,
 ) {
     let mut full = prefix.to_vec();
     if let Some(path) = tree.path() {
@@ -90,12 +141,12 @@ fn collect(
         leaves.push((offset, full));
         return;
     }
-    if full.last().is_some_and(|s| s == "self") {
+    if full.last().is_some_and(|last| last == "self") {
         full.truncate(full.len() - 1);
     }
     let local = match tree.rename() {
-        Some(r) if r.underscore_token().is_some() => None,
-        Some(r) => r.name().map(|n| n.text().to_owned()),
+        Some(rename) if rename.underscore_token().is_some() => None,
+        Some(rename) => rename.name().map(|name| name.text().to_owned()),
         None => full.last().cloned(),
     };
     if let Some(local) = local {
@@ -106,41 +157,64 @@ fn collect(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Uses, ast};
+    use ra_ap_syntax::ast::AstNode as _;
 
-    fn resolve(src: &str, path: &str) -> Option<Vec<String>> {
-        let root = crate::lint::parse(&format!("{src}\nfn _w() {{ {path}(); }}"));
+    fn resolve_last_call(src: &str) -> Option<String> {
+        let root = crate::lint::parse(src);
         let uses = Uses::new(&root);
         let call = root.descendants().filter_map(ast::CallExpr::cast).last()?;
-        uses.resolve_expr(&call.expr()?)
+        let ast::Expr::PathExpr(callee) = call.expr()? else {
+            return None;
+        };
+        uses.resolve(&callee.path()?).map(|full| full.join("::"))
     }
 
     #[test]
     fn resolves_through_imports() {
         let cases = [
-            ("use std::fs;", "fs::read", Some("std::fs::read")),
             (
-                "use std::fs::File;",
-                "File::open",
+                "use std::fs;\nfn w() { fs::read(); }",
+                Some("std::fs::read"),
+            ),
+            (
+                "use std::fs::File;\nfn w() { File::open(); }",
                 Some("std::fs::File::open"),
             ),
             (
-                "use std::{io::{self, stdin}};",
-                "stdin",
+                "use std::{io::{self, stdin}};\nfn w() { stdin(); }",
                 Some("std::io::stdin"),
             ),
             (
-                "use std::process::Command as Cmd;",
-                "Cmd::new",
+                "use std::process::Command as Cmd;\nfn w() { Cmd::new(); }",
                 Some("std::process::Command::new"),
             ),
-            ("use tokio::fs;", "fs::read", Some("tokio::fs::read")),
-            ("", "fs::read", Some("fs::read")),
-            ("use std::fs;\nfn g() { use tokio::fs; }", "fs::read", None),
+            ("fn w() { fs::read(); }", Some("fs::read")),
         ];
-        for (src, path, want) in cases {
-            let got = resolve(src, path).map(|p| p.join("::"));
-            assert_eq!(got.as_deref(), want, "{src} / {path}");
+        for (src, want) in cases {
+            assert_eq!(resolve_last_call(src).as_deref(), want, "{src}");
         }
+    }
+
+    #[test]
+    fn inner_use_shadows_only_inside_its_block() {
+        let outer = "use std::fs;\nfn g() { use tokio::fs; }\nfn w() { fs::read(); }";
+        let inner = "use std::fs;\nfn w() { use tokio::fs; fs::read(); }";
+        let module = "use std::fs;\nmod m { fn w() { fs::read(); } }";
+        assert_eq!(
+            resolve_last_call(outer).as_deref(),
+            Some("std::fs::read"),
+            "outer"
+        );
+        assert_eq!(
+            resolve_last_call(inner).as_deref(),
+            Some("tokio::fs::read"),
+            "inner"
+        );
+        assert_eq!(
+            resolve_last_call(module).as_deref(),
+            Some("fs::read"),
+            "module"
+        );
     }
 }

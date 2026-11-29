@@ -30,6 +30,7 @@ pub struct Artist {
     pub id: String,
     pub name: String,
     pub subscribers: Option<u64>,
+    pub cover_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,10 +83,10 @@ pub enum SearchResults {
 impl SearchResults {
     pub const fn len(&self) -> usize {
         match self {
-            Self::Songs(v) => v.len(),
-            Self::Albums(v) => v.len(),
-            Self::Artists(v) => v.len(),
-            Self::Playlists(v) => v.len(),
+            Self::Songs(items) => items.len(),
+            Self::Albums(items) => items.len(),
+            Self::Artists(items) => items.len(),
+            Self::Playlists(items) => items.len(),
         }
     }
 

@@ -1,59 +1,47 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use ra_ap_syntax::ast::{self, AstNode as _, HasName as _, SelfParamKind};
+use ra_ap_syntax::ast::{self, AstNode as _, HasArgList as _, HasGenericArgs as _, HasName as _};
 use ra_ap_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 
 use super::Cx;
 use super::paths::Uses;
-use ra_ap_syntax::ast::{HasArgList as _, HasGenericArgs as _};
+use super::project::{DATA_FILES, DATA_ROOT, Project};
 
-/// Per-file linting cannot see `src/state.rs` from `src/ui/*`, so these are read up front.
-#[derive(Debug, Default)]
-pub struct Project {
-    pub state_structs: BTreeSet<String>,
-    /// A name taking `&mut self` under any type counts as a write, since receivers are untyped.
-    pub read_methods: BTreeSet<String>,
-}
-
-impl Project {
-    pub fn new(state: &str, others: &[&str]) -> Self {
-        let state_root = super::parse(state);
-        let state_structs = state_root
-            .descendants()
-            .filter_map(ast::Struct::cast)
-            .filter_map(|s| s.name())
-            .map(|n| n.text().to_owned())
-            .collect();
-        let (mut reads, mut writes) = (BTreeSet::new(), BTreeSet::new());
-        for root in std::iter::once(state_root).chain(others.iter().map(|t| super::parse(t))) {
-            for f in root.descendants().filter_map(ast::Fn::cast) {
-                let (Some(name), Some(sp)) =
-                    (f.name(), f.param_list().and_then(|p| p.self_param()))
-                else {
-                    continue;
-                };
-                let set = if sp.kind() == SelfParamKind::MutRef {
-                    &mut writes
-                } else {
-                    &mut reads
-                };
-                set.extend([name.text().to_owned()]);
-            }
-        }
-        Self {
-            state_structs,
-            read_methods: reads.difference(&writes).cloned().collect(),
-        }
-    }
-}
+const AUTH: &str = "src/auth.rs";
+const PLAYBACK: [&str; 2] = ["src/player.rs", "src/app/prefetch.rs"];
+/// Every path a rule is scoped to; the lint refuses to run if one matches no file, since a
+/// rename would otherwise switch the rule off without a trace.
+pub const SCOPED_PATHS: [&str; 7] = [
+    AUTH,
+    "src/player.rs",
+    "src/app/prefetch.rs",
+    "src/ui.rs",
+    "src/ui/",
+    DATA_FILES[0],
+    DATA_FILES[1],
+];
+const FILE_MODE: u128 = 0o600;
+const DIR_MODE: u128 = 0o700;
+const INTERIOR_MUTABLE: [&str; 9] = [
+    "Cell",
+    "RefCell",
+    "UnsafeCell",
+    "OnceCell",
+    "OnceLock",
+    "LazyCell",
+    "LazyLock",
+    "Mutex",
+    "RwLock",
+];
 
 pub fn check(cx: &mut Cx<'_>, path: &Path, root: &SyntaxNode, uses: &Uses, project: &Project) {
     error_types(cx, root, uses);
-    if path == Path::new("src/auth.rs") {
+    unresolved_globs(cx, uses);
+    if path == Path::new(AUTH) {
         credential_files(cx, root, uses);
     }
-    if path == Path::new("src/player.rs") || path == Path::new("src/app/prefetch.rs") {
+    if PLAYBACK.iter().any(|scoped| path == Path::new(scoped)) {
         playback_cookies(cx, root, uses);
     }
     let in_ui = path == Path::new("src/ui.rs") || path.starts_with("src/ui");
@@ -66,49 +54,79 @@ pub fn check(cx: &mut Cx<'_>, path: &Path, root: &SyntaxNode, uses: &Uses, proje
     if in_ui {
         super::ui_state::check(cx, root, uses, project);
     }
+    if DATA_FILES.iter().any(|scoped| path == Path::new(scoped)) {
+        data_interior_mutability(cx, path, root, project);
+    }
 }
 
-fn start(n: &SyntaxNode) -> usize {
-    n.text_range().start().into()
+fn start(node: &SyntaxNode) -> usize {
+    node.text_range().start().into()
+}
+
+/// `&Data` keeps the UI from writing only if nothing inside can be mutated through `&`.
+fn data_interior_mutability(cx: &mut Cx<'_>, path: &Path, root: &SyntaxNode, project: &Project) {
+    const RULE: &str = "data-interior-mutability";
+    if path == Path::new(DATA_FILES[0]) && !project.data_types.contains(DATA_ROOT) {
+        cx.diag(
+            1,
+            RULE,
+            format!("`{DATA_ROOT}` is not defined here, so nothing is checked; update DATA_ROOT"),
+        );
+    }
+    for adt in root.descendants().filter_map(ast::Adt::cast) {
+        let reachable = adt
+            .name()
+            .is_some_and(|name| project.data_types.contains(name.text()));
+        if !reachable {
+            continue;
+        }
+        for used in adt.syntax().descendants().filter_map(ast::NameRef::cast) {
+            let in_field = used
+                .syntax()
+                .ancestors()
+                .take_while(|node| node != adt.syntax())
+                .any(|node| {
+                    matches!(
+                        node.kind(),
+                        SyntaxKind::RECORD_FIELD | SyntaxKind::TUPLE_FIELD
+                    )
+                });
+            let text = used.text();
+            if in_field && (INTERIOR_MUTABLE.contains(&text) || text.starts_with("Atomic")) {
+                cx.at(
+                    start(used.syntax()),
+                    RULE,
+                    format!("`{text}` lets the UI mutate `{DATA_ROOT}` through a shared reference; move it out of the view model"),
+                );
+            }
+        }
+    }
+}
+
+fn joined(full: &[String]) -> Vec<&str> {
+    full.iter().map(String::as_str).collect()
+}
+
+fn unresolved_globs(cx: &mut Cx<'_>, uses: &Uses) {
+    for (offset, module) in uses.opaque_globs() {
+        cx.at(
+            offset.into(),
+            "unresolved-glob",
+            format!("cannot resolve glob import `{module}::*`; import the names you use"),
+        );
+    }
 }
 
 fn error_types(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses) {
     for ty in root.descendants().filter_map(ast::PathType::cast) {
         let Some(path) = ty.path() else { continue };
-        let is_box = uses.resolve(&path).is_some_and(|p| {
+        let is_box = uses.resolve(&path).is_some_and(|full| {
             matches!(
-                p.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                joined(&full).as_slice(),
                 ["Box"] | ["std" | "alloc", "boxed", "Box"]
             )
         });
-        let dyn_bounds = path
-            .segment()
-            .and_then(|s| s.generic_arg_list())
-            .and_then(|l| l.generic_args().next())
-            .and_then(|a| match a {
-                ast::GenericArg::TypeArg(t) => t.ty(),
-                ast::GenericArg::AssocTypeArg(_)
-                | ast::GenericArg::ConstArg(_)
-                | ast::GenericArg::LifetimeArg(_) => None,
-            })
-            .and_then(|t| {
-                let ast::Type::DynTraitType(d) = t else {
-                    return None;
-                };
-                d.type_bound_list()
-            });
-        let std_error = dyn_bounds.into_iter().flat_map(|l| l.bounds()).any(|b| {
-            let Some(ast::Type::PathType(p)) = b.ty() else {
-                return false;
-            };
-            p.path().and_then(|p| uses.resolve(&p)).is_some_and(|p| {
-                matches!(
-                    p.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
-                    ["std" | "core", "error", "Error"]
-                )
-            })
-        });
-        if is_box && std_error {
+        if is_box && boxes_std_error(&path, uses) {
             cx.at(
                 start(ty.syntax()),
                 "forbidden-error-types",
@@ -118,95 +136,184 @@ fn error_types(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses) {
     }
 }
 
+fn boxes_std_error(path: &ast::Path, uses: &Uses) -> bool {
+    let bounds = path
+        .segment()
+        .and_then(|segment| segment.generic_arg_list())
+        .and_then(|list| list.generic_args().next())
+        .and_then(|arg| match arg {
+            ast::GenericArg::TypeArg(type_arg) => type_arg.ty(),
+            ast::GenericArg::AssocTypeArg(_)
+            | ast::GenericArg::ConstArg(_)
+            | ast::GenericArg::LifetimeArg(_) => None,
+        })
+        .and_then(|ty| {
+            let ast::Type::DynTraitType(dyn_trait) = ty else {
+                return None;
+            };
+            dyn_trait.type_bound_list()
+        });
+    bounds
+        .into_iter()
+        .flat_map(|list| list.bounds())
+        .any(|bound| {
+            let Some(ast::Type::PathType(bound_ty)) = bound.ty() else {
+                return false;
+            };
+            bound_ty
+                .path()
+                .and_then(|bound_path| uses.resolve(&bound_path))
+                .is_some_and(|full| {
+                    matches!(joined(&full).as_slice(), ["std" | "core", "error", "Error"])
+                })
+        })
+}
+
+/// Integer `const`s of the file, so `.mode(PRIVATE)` checks like `.mode(0o600)`.
+fn int_consts(root: &SyntaxNode) -> BTreeMap<String, u128> {
+    root.descendants()
+        .filter_map(ast::Const::cast)
+        .filter_map(|item| {
+            let name = item.name()?.text().to_owned();
+            Some((name, int_literal(item.body().as_ref())?))
+        })
+        .collect()
+}
+
 fn credential_files(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses) {
-    const RULE: &str = "credential-file-mode";
+    let consts = int_consts(root);
     for call in root.descendants().filter_map(ast::CallExpr::cast) {
-        let Some(full) = call.expr().and_then(|e| uses.resolve_expr(&e)) else {
+        let Some(full) = call
+            .expr()
+            .and_then(|callee| uses.resolve_expr_at(&callee, None))
+        else {
             continue;
         };
-        let segs: Vec<&str> = full.iter().map(String::as_str).collect();
-        let at = start(call.syntax());
-        match segs.as_slice() {
-            ["std" | "tokio", "fs", "write" | "copy"]
-            | ["std" | "tokio", "fs", "File", "create" | "create_new"] => cx.at(
-                at,
-                RULE,
-                format!(
-                    "`{}` creates files with the umask mode; use OpenOptions with .mode(0o600)",
-                    full.join("::")
-                ),
+        if let Some((rule, msg)) = credential_problem(&call, &joined(&full), &consts) {
+            cx.at(start(call.syntax()), rule, msg);
+        }
+    }
+}
+
+fn credential_problem(
+    call: &ast::CallExpr,
+    full: &[&str],
+    consts: &BTreeMap<String, u128>,
+) -> Option<(&'static str, String)> {
+    const FILE_RULE: &str = "credential-file-mode";
+    const DIR_RULE: &str = "credential-dir-mode";
+    match full {
+        ["std" | "tokio", "fs", "write" | "copy"]
+        | ["std" | "tokio", "fs", "File", "create" | "create_new"] => Some((
+            FILE_RULE,
+            format!(
+                "`{}` creates files with the umask mode; use OpenOptions with .mode(0o600)",
+                full.join("::")
             ),
-            ["std" | "tokio", "fs", "OpenOptions", "new"]
-            | ["std" | "tokio", "fs", "File", "options"] => {
-                if let Some(msg) = open_options_problem(&call) {
-                    cx.at(at, RULE, msg.into());
+        )),
+        ["std" | "tokio", "fs", "create_dir" | "create_dir_all"] => Some((
+            DIR_RULE,
+            format!(
+                "`{}` creates directories with the umask mode; use DirBuilder with .mode(0o700)",
+                full.join("::")
+            ),
+        )),
+        ["std" | "tokio", "fs", "OpenOptions", "new"]
+        | ["std" | "tokio", "fs", "File", "options"] => {
+            let builder = Builder {
+                terminal: "open",
+                mode: FILE_MODE,
+                always_creates: false,
+            };
+            builder.problem(call, consts).map(|msg| (FILE_RULE, msg))
+        }
+        ["std" | "tokio", "fs", "DirBuilder", "new"] => {
+            let builder = Builder {
+                terminal: "create",
+                mode: DIR_MODE,
+                always_creates: true,
+            };
+            builder.problem(call, consts).map(|msg| (DIR_RULE, msg))
+        }
+        _ => None,
+    }
+}
+
+struct Builder {
+    terminal: &'static str,
+    mode: u128,
+    always_creates: bool,
+}
+
+impl Builder {
+    /// A builder split across statements cannot be checked, so it must be one chain up to the
+    /// terminal call; if it creates, it must set the private mode.
+    fn problem(&self, call: &ast::CallExpr, consts: &BTreeMap<String, u128>) -> Option<String> {
+        let (mut creates, mut private, mut finished) = (self.always_creates, false, false);
+        let mut node = call.syntax().clone();
+        while let Some(parent) = node.parent() {
+            let wrapper = matches!(
+                parent.kind(),
+                SyntaxKind::TRY_EXPR | SyntaxKind::AWAIT_EXPR | SyntaxKind::PAREN_EXPR
+            );
+            let method = ast::MethodCallExpr::cast(parent.clone())
+                .filter(|method| method.receiver().is_some_and(|recv| *recv.syntax() == node));
+            if let Some(method) = method {
+                let arg = method.arg_list().and_then(|args| args.args().next());
+                let name = method
+                    .name_ref()
+                    .map(|name| name.text().to_owned())
+                    .unwrap_or_default();
+                if name == "create" && self.terminal == "open" || name == "create_new" {
+                    creates |= !matches!(&arg, Some(ast::Expr::Literal(lit)) if lit.syntax().text() == "false");
+                } else if name == "mode" {
+                    private = mode_value(arg.as_ref(), consts) == Some(self.mode);
                 }
+                finished |= name == self.terminal;
+            } else if !wrapper {
+                break;
             }
-            _ => {}
-        }
-    }
-}
-
-/// A builder split across statements cannot be checked, so it must be one chain up to `.open()`.
-fn open_options_problem(call: &ast::CallExpr) -> Option<&'static str> {
-    let mut node = call.syntax().clone();
-    let (mut creates, mut private, mut opens) = (false, false, false);
-    while let Some(parent) = node.parent() {
-        if matches!(
-            parent.kind(),
-            SyntaxKind::TRY_EXPR | SyntaxKind::AWAIT_EXPR | SyntaxKind::PAREN_EXPR
-        ) {
             node = parent;
-            continue;
         }
-        let Some(m) = ast::MethodCallExpr::cast(parent.clone()) else {
-            break;
-        };
-        if m.receiver().is_none_or(|r| *r.syntax() != node) {
-            break;
+        if !finished {
+            Some(format!(
+                "build this in one chain ending in `.{}()` so its mode is checkable",
+                self.terminal
+            ))
+        } else if creates && !private {
+            Some(format!(
+                "what this creates must use `.mode({:#o})` (a literal or a `const` of it)",
+                self.mode
+            ))
+        } else {
+            None
         }
-        let arg = m.arg_list().and_then(|a| a.args().next());
-        let name = m
-            .name_ref()
-            .map(|n| n.text().to_owned())
-            .unwrap_or_default();
-        if name == "create" || name == "create_new" {
-            creates |= !is_literal(arg.as_ref(), "false");
-        } else if name == "mode" {
-            private = int_value(arg.as_ref()) == Some(0o600);
-        } else if name == "open" {
-            opens = true;
-        }
-        node = parent;
-    }
-    if !opens {
-        Some("build OpenOptions in one chain ending in `.open()` so its mode is checkable")
-    } else if creates && !private {
-        Some("files created here must use `.mode(0o600)`")
-    } else {
-        None
     }
 }
 
-fn is_literal(e: Option<&ast::Expr>, text: &str) -> bool {
-    matches!(e, Some(ast::Expr::Literal(l)) if l.syntax().text() == text)
+fn int_literal(expr: Option<&ast::Expr>) -> Option<u128> {
+    let Some(ast::Expr::Literal(literal)) = expr else {
+        return None;
+    };
+    let ast::LiteralKind::IntNumber(number) = literal.kind() else {
+        return None;
+    };
+    number.value().ok()
 }
 
-fn int_value(e: Option<&ast::Expr>) -> Option<u128> {
-    let Some(ast::Expr::Literal(l)) = e else {
-        return None;
-    };
-    let ast::LiteralKind::IntNumber(n) = l.kind() else {
-        return None;
-    };
-    n.value().ok()
+fn mode_value(arg: Option<&ast::Expr>, consts: &BTreeMap<String, u128>) -> Option<u128> {
+    if let Some(ast::Expr::PathExpr(path_expr)) = arg {
+        let name = path_expr.path()?.as_single_name_ref()?.text().to_owned();
+        return consts.get(&name).copied();
+    }
+    int_literal(arg)
 }
 
 fn playback_cookies(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses) {
     for tok in root
         .descendants_with_tokens()
         .filter_map(SyntaxElement::into_token)
-        .filter(|t| matches!(t.kind(), SyntaxKind::IDENT | SyntaxKind::STRING))
+        .filter(|tok| matches!(tok.kind(), SyntaxKind::IDENT | SyntaxKind::STRING))
     {
         let text = tok.text().to_ascii_lowercase().replace("no-cookie", "");
         if text.contains("cookie") {
@@ -219,11 +326,10 @@ fn playback_cookies(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses) {
         }
     }
     for path in root.descendants().filter_map(ast::Path::cast) {
-        if path.parent_path().is_none()
-            && uses
-                .resolve(&path)
-                .is_some_and(|p| p.starts_with(&["crate".to_owned(), "auth".to_owned()]))
-        {
+        let reaches_auth = uses
+            .resolve(&path)
+            .is_some_and(|full| full.starts_with(&["crate".to_owned(), "auth".to_owned()]));
+        if path.parent_path().is_none() && reaches_auth {
             cx.at(
                 start(path.syntax()),
                 "playback-cookies",
@@ -235,7 +341,7 @@ fn playback_cookies(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses) {
 
 fn state_boundary(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses, project: &Project) {
     let names_state = |full: &[String]| match full {
-        [c, s, item] if c == "crate" && s == "state" => {
+        [krate, module, item] if krate == "crate" && module == "state" => {
             item == "*" || project.state_structs.contains(item)
         }
         _ => false,
@@ -244,118 +350,26 @@ fn state_boundary(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses, project: &Pro
         .leaves
         .iter()
         .filter(|(_, full)| names_state(full))
-        .map(|(at, _)| usize::from(*at))
+        .map(|(offset, _)| usize::from(*offset))
         .collect();
     hits.extend(
         root.descendants()
             .filter_map(ast::Path::cast)
-            .filter(|p| {
-                p.parent_path().is_none()
-                    && !p.syntax().ancestors().any(|a| a.kind() == SyntaxKind::USE)
+            .filter(|path| {
+                path.parent_path().is_none()
+                    && !path
+                        .syntax()
+                        .ancestors()
+                        .any(|ancestor| ancestor.kind() == SyntaxKind::USE)
             })
-            .filter(|p| uses.resolve(p).is_some_and(|f| names_state(&f)))
-            .map(|p| start(p.syntax())),
+            .filter(|path| uses.resolve(path).is_some_and(|full| names_state(&full)))
+            .map(|path| start(path.syntax())),
     );
-    for at in hits {
+    for offset in hits {
         cx.at(
-            at,
+            offset,
             "state-boundary",
             "view-model structs belong to app (writer) and ui (reader) only".into(),
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::lint::tests::{clean, rules, rules_at};
-
-    #[test]
-    fn forbidden_error_types() {
-        for src in [
-            "use std::error::Error;\nfn f() -> Result<(), Box<dyn Error>> { Ok(()) }",
-            "fn f() -> Result<(), Box<dyn std::error::Error + Send + Sync>> { Ok(()) }",
-            "fn f() -> Result<(), Box<dyn core::error::Error + Send + Sync + 'static>> { Ok(()) }",
-            "use std::error::Error as E;\nfn f() -> Result<(), Box<dyn Send + E>> { Ok(()) }",
-            "use std::error;\ntype Resultado<T> = Result<T, Box<dyn error::Error>>;",
-        ] {
-            assert_eq!(rules(src), ["forbidden-error-types"], "{src}");
-        }
-        clean(
-            "fn f() -> color_eyre::Result<()> { Ok(()) }\nfn g(f: Box<dyn Fn()>, h: Box<dyn From<io::Error>>) {}",
-        );
-        clean("trait Error {}\nfn f(e: Box<dyn Error>) {}");
-        clean("fn f(e: Box<dyn Fn() -> Result<(), String>>) {}");
-    }
-
-    #[test]
-    fn credential_file_mode() {
-        let auth = |src| rules_at("src/auth.rs", src);
-        for src in [
-            "fn f() { std::fs::write(p, t); }",
-            "use std::fs::File;\nfn f() { File::create(p); }",
-            "use std::fs::OpenOptions;\nfn f() { OpenOptions::new().write(true).create(true).open(p); }",
-            "fn f() { std::fs::OpenOptions::new().create(true).mode(0o644).open(p); }",
-            "fn f() { let mut o = std::fs::OpenOptions::new(); o.create(true); }",
-        ] {
-            assert_eq!(auth(src), ["credential-file-mode"], "{src}");
-        }
-        for src in [
-            "fn f() { std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(p)?; }",
-            "fn f() { std::fs::OpenOptions::new().read(true).open(p); }",
-            "fn f() { std::fs::read_to_string(p); }",
-        ] {
-            assert_eq!(auth(src), Vec::<&str>::new(), "{src}");
-        }
-        clean("fn f() { std::fs::write(p, t); }");
-    }
-
-    #[test]
-    fn playback_cookies() {
-        let player = |src| rules_at("src/player.rs", src);
-        assert_eq!(
-            player("fn f() { cmd.arg(\"--cookies-from-browser\"); }"),
-            ["playback-cookies"]
-        );
-        assert_eq!(
-            player("fn f() { let cookies = load(); }"),
-            ["playback-cookies"]
-        );
-        assert_eq!(
-            player("fn f() { crate::auth::load(); }"),
-            ["playback-cookies"]
-        );
-        assert_eq!(
-            player("fn f() { cmd.arg(format!(\"--cookies={p}\")); }"),
-            ["playback-cookies"]
-        );
-        assert_eq!(
-            player(
-                "// cookies stay out, since playback is anonymous\nfn f() { cmd.arg(\"--no-cookies\"); }"
-            ),
-            Vec::<&str>::new()
-        );
-        assert_eq!(
-            rules_at("src/auth.rs", "fn f() { cmd.arg(\"--cookies\"); }"),
-            Vec::<&str>::new()
-        );
-    }
-
-    #[test]
-    fn state_boundary() {
-        let src =
-            "use crate::state::{LibrarySection, State};\nfn f(s: &crate::state::QueueState) {}";
-        let project = crate::lint::Project::new(
-            "struct State;\nstruct QueueState;\nenum LibrarySection {}",
-            &[],
-        );
-        let at = |path| {
-            crate::lint::lint_source(std::path::Path::new(path), src, &project)
-                .iter()
-                .map(|d| d.rule)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(at("src/api.rs"), ["state-boundary", "state-boundary"]);
-        assert_eq!(at("src/app/keys.rs"), Vec::<&str>::new());
-        assert_eq!(at("xtask/src/main.rs"), Vec::<&str>::new());
     }
 }

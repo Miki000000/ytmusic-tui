@@ -6,6 +6,8 @@ use std::time::Duration;
 use crate::model::{Album, Artist, Collection, Playlist, SearchKind, SearchResults, Track};
 use crate::state::LibrarySection;
 
+const HTTP_UNAUTHORIZED: u16 = 401;
+const HTTP_FORBIDDEN: u16 = 403;
 const PLAYLIST_LIMIT: usize = 300;
 const LIBRARY_LIMIT: usize = 200;
 
@@ -15,8 +17,8 @@ pub struct Api {
 }
 
 impl std::fmt::Debug for Api {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Api").finish_non_exhaustive()
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Api").finish_non_exhaustive()
     }
 }
 
@@ -35,17 +37,17 @@ fn names(artists: &[ArtistId]) -> String {
         .join(", ")
 }
 
-fn track(t: TrackItem, album: Option<(&str, &Option<String>)>) -> Track {
-    let cover_url = largest(&t.cover).or_else(|| album.and_then(|(_, c)| c.clone()));
+fn track(item: TrackItem, album: Option<(&str, &Option<String>)>) -> Track {
+    let cover_url = largest(&item.cover).or_else(|| album.and_then(|(_, c)| c.clone()));
     Track {
-        id: t.id,
-        title: t.name,
-        artists: names(&t.artists),
-        album: t
+        id: item.id,
+        title: item.name,
+        artists: names(&item.artists),
+        album: item
             .album
             .map(|a| a.name)
             .or_else(|| album.map(|(n, _)| n.to_owned())),
-        duration: t.duration.map(|s| Duration::from_secs(u64::from(s))),
+        duration: item.duration.map(|s| Duration::from_secs(u64::from(s))),
         cover_url,
     }
 }
@@ -54,39 +56,40 @@ fn tracks(items: Vec<TrackItem>, album: Option<(&str, &Option<String>)>) -> Vec<
     items.into_iter().map(|t| track(t, album)).collect()
 }
 
-fn album(a: AlbumItem) -> Album {
+fn album(album_item: AlbumItem) -> Album {
     Album {
-        artists: names(&a.artists),
-        cover_url: largest(&a.cover),
-        id: a.id,
-        title: a.name,
-        year: a.year,
+        artists: names(&album_item.artists),
+        cover_url: largest(&album_item.cover),
+        id: album_item.id,
+        title: album_item.name,
+        year: album_item.year,
     }
 }
 
-fn artist(a: ArtistItem) -> Artist {
+fn artist(artist_item: ArtistItem) -> Artist {
     Artist {
-        id: a.id,
-        name: a.name,
-        subscribers: a.subscriber_count,
+        id: artist_item.id,
+        name: artist_item.name,
+        subscribers: artist_item.subscriber_count,
+        cover_url: largest(&artist_item.avatar),
     }
 }
 
-fn playlist(p: MusicPlaylistItem) -> Playlist {
+fn playlist(playlist_item: MusicPlaylistItem) -> Playlist {
     Playlist {
-        cover_url: largest(&p.thumbnail),
-        id: p.id,
-        title: p.name,
-        owner: p.channel.map(|c| c.name),
-        track_count: p.track_count,
+        cover_url: largest(&playlist_item.thumbnail),
+        id: playlist_item.id,
+        title: playlist_item.name,
+        owner: playlist_item.channel.map(|c| c.name),
+        track_count: playlist_item.track_count,
     }
 }
 
-pub fn is_auth_error(e: &color_eyre::Report) -> bool {
+pub fn is_auth_error(error: &color_eyre::Report) -> bool {
     use rustypipe::error::Error;
     matches!(
-        e.downcast_ref::<Error>(),
-        Some(Error::Auth(_) | Error::HttpStatus(401 | 403, _))
+        error.downcast_ref::<Error>(),
+        Some(Error::Auth(_) | Error::HttpStatus(HTTP_UNAUTHORIZED | HTTP_FORBIDDEN, _))
     )
 }
 
@@ -103,14 +106,15 @@ impl Api {
     }
 
     pub async fn search(&self, kind: SearchKind, query: &str) -> Result<SearchResults> {
-        let q = self.rp.query();
+        let client = self.rp.query();
         Ok(match kind {
             SearchKind::Songs => SearchResults::Songs(tracks(
-                q.music_search_tracks(query).await?.items.items,
+                client.music_search_tracks(query).await?.items.items,
                 None,
             )),
             SearchKind::Albums => SearchResults::Albums(
-                q.music_search_albums(query)
+                client
+                    .music_search_albums(query)
                     .await?
                     .items
                     .items
@@ -119,7 +123,8 @@ impl Api {
                     .collect(),
             ),
             SearchKind::Artists => SearchResults::Artists(
-                q.music_search_artists(query)
+                client
+                    .music_search_artists(query)
                     .await?
                     .items
                     .items
@@ -128,7 +133,8 @@ impl Api {
                     .collect(),
             ),
             SearchKind::Playlists => SearchResults::Playlists(
-                q.music_search_playlists(query, false)
+                client
+                    .music_search_playlists(query, false)
                     .await?
                     .items
                     .items
@@ -140,60 +146,65 @@ impl Api {
     }
 
     pub async fn album(&self, id: &str) -> Result<Collection> {
-        let a = self.rp.query().music_album(id).await?;
-        let cover_url = largest(&a.cover);
-        let year = a.year.map_or_else(String::new, |y| format!(" · {y}"));
+        let album_page = self.rp.query().music_album(id).await?;
+        let cover_url = largest(&album_page.cover);
+        let year = album_page
+            .year
+            .map_or_else(String::new, |y| format!(" · {y}"));
         Ok(Collection {
-            subtitle: format!("Album · {}{year}", names(&a.artists)),
-            tracks: tracks(a.tracks, Some((&a.name, &cover_url))),
-            title: a.name,
+            subtitle: format!("Album · {}{year}", names(&album_page.artists)),
+            tracks: tracks(album_page.tracks, Some((&album_page.name, &cover_url))),
+            title: album_page.name,
             cover_url,
         })
     }
 
     pub async fn playlist(&self, id: &str, authenticated: bool) -> Result<Collection> {
-        let q = if authenticated {
+        let query = if authenticated {
             self.rp.query().authenticated()
         } else {
             self.rp.query()
         };
-        let mut p = q.music_playlist(id).await?;
-        p.tracks.extend_limit(&q, PLAYLIST_LIMIT).await?;
-        let owner = p
+        let mut playlist_page = query.music_playlist(id).await?;
+        playlist_page
+            .tracks
+            .extend_limit(&query, PLAYLIST_LIMIT)
+            .await?;
+        let owner = playlist_page
             .channel
             .map_or_else(String::new, |c| format!(" · {}", c.name));
         Ok(Collection {
             subtitle: format!("Playlist{owner}"),
-            cover_url: largest(&p.thumbnail),
-            tracks: tracks(p.tracks.items, None),
-            title: p.name,
+            cover_url: largest(&playlist_page.thumbnail),
+            tracks: tracks(playlist_page.tracks.items, None),
+            title: playlist_page.name,
         })
     }
 
     pub async fn artist(&self, id: &str) -> Result<Collection> {
-        let a = self.rp.query().music_artist(id, false).await?;
-        let subs = a
+        let artist_page = self.rp.query().music_artist(id, false).await?;
+        let subs = artist_page
             .subscriber_count
             .map_or_else(String::new, |n| format!(" · {n} subscribers"));
         Ok(Collection {
             subtitle: format!("Artist{subs}"),
-            cover_url: largest(&a.header_image),
-            tracks: tracks(a.tracks, None),
-            title: a.name,
+            cover_url: largest(&artist_page.header_image),
+            tracks: tracks(artist_page.tracks, None),
+            title: artist_page.name,
         })
     }
 
     pub async fn radio(&self, track_id: &str) -> Result<Vec<Track>> {
-        let r = self.rp.query().music_radio_track(track_id).await?;
-        Ok(tracks(r.items, None))
+        let radio = self.rp.query().music_radio_track(track_id).await?;
+        Ok(tracks(radio.items, None))
     }
 
     pub async fn lyrics(&self, track_id: &str) -> Result<Option<String>> {
-        let q = self.rp.query();
-        let Some(id) = q.music_details(track_id).await?.lyrics_id else {
+        let query = self.rp.query();
+        let Some(id) = query.music_details(track_id).await?.lyrics_id else {
             return Ok(None);
         };
-        Ok(Some(q.music_lyrics(id).await?.body))
+        Ok(Some(query.music_lyrics(id).await?.body))
     }
 
     pub async fn recommended(&self, personal: bool) -> Result<(&'static str, Vec<Track>)> {
@@ -205,13 +216,13 @@ impl Api {
     }
 
     async fn personal_picks(&self) -> Result<(&'static str, Vec<Track>)> {
-        let q = self.rp.query();
-        let history = q.music_history().await?;
+        let query = self.rp.query();
+        let history = query.music_history().await?;
         let seed = history
             .items
             .first()
             .ok_or_else(|| color_eyre::eyre::eyre!("empty history"))?;
-        let radio = q.music_radio_track(&seed.item.id).await?;
+        let radio = query.music_radio_track(&seed.item.id).await?;
         Ok(("Based on your history", tracks(radio.items, None)))
     }
 
@@ -224,32 +235,35 @@ impl Api {
     }
 
     pub async fn library(&self, section: LibrarySection) -> Result<SearchResults> {
-        let q = self.rp.query();
+        let query = self.rp.query();
         Ok(match section {
             LibrarySection::Liked => {
-                let mut p = q.music_liked_tracks().await?;
-                p.tracks.extend_limit(&q, PLAYLIST_LIMIT).await?;
-                SearchResults::Songs(tracks(p.tracks.items, None))
+                let mut liked = query.music_liked_tracks().await?;
+                liked.tracks.extend_limit(&query, PLAYLIST_LIMIT).await?;
+                SearchResults::Songs(tracks(liked.tracks.items, None))
             }
             LibrarySection::History => {
-                let mut h = q.music_history().await?;
-                h.extend_limit(&q, LIBRARY_LIMIT).await?;
-                SearchResults::Songs(tracks(h.items.into_iter().map(|i| i.item).collect(), None))
+                let mut history = query.music_history().await?;
+                history.extend_limit(&query, LIBRARY_LIMIT).await?;
+                SearchResults::Songs(tracks(
+                    history.items.into_iter().map(|i| i.item).collect(),
+                    None,
+                ))
             }
             LibrarySection::Playlists => {
-                let mut p = q.music_saved_playlists().await?;
-                p.extend_limit(&q, LIBRARY_LIMIT).await?;
-                SearchResults::Playlists(p.items.into_iter().map(playlist).collect())
+                let mut saved = query.music_saved_playlists().await?;
+                saved.extend_limit(&query, LIBRARY_LIMIT).await?;
+                SearchResults::Playlists(saved.items.into_iter().map(playlist).collect())
             }
             LibrarySection::Albums => {
-                let mut p = q.music_saved_albums().await?;
-                p.extend_limit(&q, LIBRARY_LIMIT).await?;
-                SearchResults::Albums(p.items.into_iter().map(album).collect())
+                let mut saved = query.music_saved_albums().await?;
+                saved.extend_limit(&query, LIBRARY_LIMIT).await?;
+                SearchResults::Albums(saved.items.into_iter().map(album).collect())
             }
             LibrarySection::Artists => {
-                let mut p = q.music_saved_artists().await?;
-                p.extend_limit(&q, LIBRARY_LIMIT).await?;
-                SearchResults::Artists(p.items.into_iter().map(artist).collect())
+                let mut saved = query.music_saved_artists().await?;
+                saved.extend_limit(&query, LIBRARY_LIMIT).await?;
+                SearchResults::Artists(saved.items.into_iter().map(artist).collect())
             }
         })
     }

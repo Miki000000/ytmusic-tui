@@ -2,33 +2,38 @@
 
 mod lint;
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+use lint::{Diag, Project, SourceFileRef};
+
+const ROOTS: [&str; 6] = [
+    "src",
+    "xtask/src",
+    "tests",
+    "benches",
+    "examples",
+    "build.rs",
+];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {
             rust_files(&path, out)?;
-        } else if path.extension().is_some_and(|e| e == "rs") {
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
             out.push(path);
         }
     }
     Ok(())
 }
 
-fn run_lint() -> std::io::Result<ExitCode> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+/// `(workspace-relative path with `/` separators, contents)`, sorted by path.
+fn sources(root: &Path) -> std::io::Result<Vec<(String, String)>> {
     let mut files = Vec::new();
-    for entry in [
-        "src",
-        "xtask/src",
-        "tests",
-        "benches",
-        "examples",
-        "build.rs",
-    ] {
+    for entry in ROOTS {
         let path = root.join(entry);
         if path.is_dir() {
             rust_files(&path, &mut files)?;
@@ -37,38 +42,154 @@ fn run_lint() -> std::io::Result<ExitCode> {
         }
     }
     files.sort();
-    let read = |p: &str| std::fs::read_to_string(root.join(p));
-    let project = lint::Project::new(&read("src/state.rs")?, &[&read("src/model.rs")?]);
+    files
+        .iter()
+        .map(|file| {
+            let rel = file.strip_prefix(root).unwrap_or(file);
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            Ok((rel, std::fs::read_to_string(file)?))
+        })
+        .collect()
+}
+
+fn unmatched_scopes(files: &[(String, String)]) -> Vec<&'static str> {
+    lint::SCOPED_PATHS
+        .iter()
+        .copied()
+        .filter(|scope| {
+            !files.iter().any(|(rel, _)| {
+                if scope.ends_with('/') {
+                    rel.starts_with(scope)
+                } else {
+                    rel == scope
+                }
+            })
+        })
+        .collect()
+}
+
+fn diagnostics(files: &[(String, String)]) -> Vec<(String, Diag)> {
+    let refs: Vec<SourceFileRef<'_>> = files
+        .iter()
+        .map(|(path, text)| SourceFileRef { path, text })
+        .collect();
+    let project = Project::build(&refs);
+    files
+        .iter()
+        .flat_map(|(rel, text)| {
+            lint::lint_source(Path::new(rel), text, &project)
+                .into_iter()
+                .map(|diag| (rel.clone(), diag))
+        })
+        .collect()
+}
+
+fn run_lint(files: &[(String, String)]) -> std::io::Result<ExitCode> {
     let mut out = std::io::stdout().lock();
-    let mut violations = 0;
-    for file in &files {
-        let text = std::fs::read_to_string(file)?;
-        let rel = file.strip_prefix(&root).unwrap_or(file);
-        for d in lint::lint_source(rel, &text, &project) {
-            writeln!(out, "{}:{}: [{}] {}", rel.display(), d.line, d.rule, d.msg)?;
-            violations += 1;
-        }
+    let mut errors = 0;
+    for (rel, diag) in diagnostics(files) {
+        errors += 1;
+        writeln!(out, "{rel}:{}: [{}] {}", diag.line, diag.rule, diag.msg)?;
     }
     writeln!(
         out,
-        "xtask lint: {violations} violation(s) in {} file(s)",
+        "xtask lint: {errors} violation(s) in {} file(s)",
         files.len()
     )?;
-    Ok(if violations == 0 {
+    Ok(if errors == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
 }
 
-fn main() -> std::io::Result<ExitCode> {
-    if std::env::args().nth(1).as_deref() == Some("lint") {
-        return run_lint();
+/// Counts one rule's findings by file and by message, to size a rule before adding it.
+fn run_measure(files: &[(String, String)], rule: &str) -> std::io::Result<ExitCode> {
+    let mut by_file: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_msg: BTreeMap<String, usize> = BTreeMap::new();
+    for (rel, diag) in diagnostics(files) {
+        if diag.rule == rule {
+            *by_file.entry(rel).or_default() += 1;
+            *by_msg.entry(diag.msg).or_default() += 1;
+        }
     }
+    let mut out = std::io::stdout().lock();
     writeln!(
-        std::io::stderr(),
-        "usage: cargo xtask lint\nrules: {}",
-        lint::RULES.join(", ")
+        out,
+        "{rule}: {} finding(s)",
+        by_file.values().sum::<usize>()
     )?;
-    Ok(ExitCode::from(2))
+    for (rel, count) in &by_file {
+        writeln!(out, "  {count:>4}  {rel}")?;
+    }
+    let mut ranked: Vec<(&String, &usize)> = by_msg.iter().collect();
+    ranked.sort_by(|left, right| right.1.cmp(left.1).then(left.0.cmp(right.0)));
+    for (msg, count) in ranked {
+        writeln!(out, "  {count:>4}  {msg}")?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> std::io::Result<ExitCode> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let command = args.first().map(String::as_str);
+    if !matches!(command, Some("lint" | "measure")) {
+        writeln!(
+            std::io::stderr(),
+            "usage: cargo xtask lint | cargo xtask measure <rule>\nrules: {}",
+            lint::RULES.join(", ")
+        )?;
+        return Ok(ExitCode::from(2));
+    }
+    let files = sources(&root)?;
+    let missing = unmatched_scopes(&files);
+    if !missing.is_empty() {
+        writeln!(
+            std::io::stderr(),
+            "xtask lint: scoped paths match no file, so their rules would silently stop: {}",
+            missing.join(", ")
+        )?;
+        return Ok(ExitCode::from(2));
+    }
+    match args.get(1) {
+        Some(rule) if command == Some("measure") => run_measure(&files, rule),
+        _ => run_lint(&files),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unmatched_scopes;
+
+    #[test]
+    fn renamed_scoped_file_is_reported() {
+        let present = |paths: &[&str]| -> Vec<(String, String)> {
+            paths
+                .iter()
+                .map(|path| ((*path).to_owned(), String::new()))
+                .collect()
+        };
+        let all = present(&[
+            "src/auth.rs",
+            "src/player.rs",
+            "src/app/prefetch.rs",
+            "src/ui.rs",
+            "src/ui/lists.rs",
+            "src/state.rs",
+            "src/model.rs",
+        ]);
+        assert!(unmatched_scopes(&all).is_empty(), "every scope matches");
+        let renamed = present(&[
+            "src/credentials.rs",
+            "src/player.rs",
+            "src/ui.rs",
+            "src/state.rs",
+            "src/model.rs",
+        ]);
+        assert_eq!(
+            unmatched_scopes(&renamed),
+            ["src/auth.rs", "src/app/prefetch.rs", "src/ui/"]
+        );
+    }
 }

@@ -1,31 +1,41 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
 
-use super::{App, Source};
+use super::{App, Direction, Edge, Hovered, QueueMode, RadioMode, ResultsFrom, Source};
 use crate::model::{SearchKind, SearchResults, Track};
-use crate::state::{AccountPopup, AuthStatus, LibrarySection, Repeat, ToastLevel, View};
+use crate::state::{AccountPopup, Advance, AuthStatus, LibrarySection, Repeat, ToastLevel, View};
 
 const SEEK_SECS: i32 = 5;
 const VOLUME_STEP: u8 = 5;
+const VOLUME_MAX: u8 = 100;
 
-fn step(list: &mut ListState, len: usize, down: bool) {
+const fn cycled(index: usize, len: usize, direction: Direction) -> usize {
+    match direction {
+        Direction::Forward => (index + 1) % len,
+        Direction::Backward => (index + len - 1) % len,
+    }
+}
+
+fn step(list: &mut ListState, len: usize, direction: Direction) {
     if len == 0 {
         return;
     }
-    let next = match (list.selected(), down) {
+    let next = match (list.selected(), direction) {
         (None, _) => 0,
-        (Some(i), true) => (i + 1).min(len - 1),
-        (Some(i), false) => i.saturating_sub(1),
+        (Some(i), Direction::Forward) => (i + 1).min(len - 1),
+        (Some(i), Direction::Backward) => i.saturating_sub(1),
     };
     list.select(Some(next));
 }
 
-fn byte_index(s: &str, chars: usize) -> usize {
-    s.char_indices().nth(chars).map_or(s.len(), |(i, _)| i)
+fn byte_index(text: &str, chars: usize) -> usize {
+    text.char_indices()
+        .nth(chars)
+        .map_or(text.len(), |(i, _)| i)
 }
 
-fn remove_char(s: &mut String, chars: usize) {
-    s.replace_range(byte_index(s, chars)..byte_index(s, chars + 1), "");
+fn remove_char(text: &mut String, chars: usize) {
+    text.replace_range(byte_index(text, chars)..byte_index(text, chars + 1), "");
 }
 
 impl App {
@@ -47,28 +57,30 @@ impl App {
     }
 
     fn on_search_key(&mut self, code: KeyCode) {
-        let s = &mut self.state.search;
-        let len = s.input.chars().count();
+        let search = &mut self.state.search;
+        let len = search.input.chars().count();
         match code {
-            KeyCode::Esc => s.editing = false,
+            KeyCode::Esc => search.editing = false,
             KeyCode::Enter => self.search(),
-            KeyCode::Tab => self.cycle_kind(true),
-            KeyCode::BackTab => self.cycle_kind(false),
-            KeyCode::Char(c) => {
-                s.input.insert(byte_index(&s.input, s.cursor), c);
-                s.cursor += 1;
+            KeyCode::Tab => self.cycle_kind(Direction::Forward),
+            KeyCode::BackTab => self.cycle_kind(Direction::Backward),
+            KeyCode::Char(typed) => {
+                search
+                    .input
+                    .insert(byte_index(&search.input, search.cursor), typed);
+                search.cursor += 1;
             }
-            KeyCode::Backspace if s.cursor > 0 => {
-                remove_char(&mut s.input, s.cursor - 1);
-                s.cursor -= 1;
+            KeyCode::Backspace if search.cursor > 0 => {
+                remove_char(&mut search.input, search.cursor - 1);
+                search.cursor -= 1;
             }
-            KeyCode::Delete if s.cursor < len => {
-                remove_char(&mut s.input, s.cursor);
+            KeyCode::Delete if search.cursor < len => {
+                remove_char(&mut search.input, search.cursor);
             }
-            KeyCode::Left => s.cursor = s.cursor.saturating_sub(1),
-            KeyCode::Right => s.cursor = (s.cursor + 1).min(len),
-            KeyCode::Home => s.cursor = 0,
-            KeyCode::End => s.cursor = len,
+            KeyCode::Left => search.cursor = search.cursor.saturating_sub(1),
+            KeyCode::Right => search.cursor = (search.cursor + 1).min(len),
+            KeyCode::Home => search.cursor = 0,
+            KeyCode::End => search.cursor = len,
             KeyCode::PageUp
             | KeyCode::PageDown
             | KeyCode::Insert
@@ -90,18 +102,13 @@ impl App {
         }
     }
 
-    fn cycle_kind(&mut self, forward: bool) {
+    fn cycle_kind(&mut self, direction: Direction) {
         let all = SearchKind::ALL;
-        let i = all
+        let current = all
             .iter()
-            .position(|k| *k == self.state.search.kind)
+            .position(|kind| *kind == self.state.search.kind)
             .unwrap_or(0);
-        let i = if forward {
-            (i + 1) % all.len()
-        } else {
-            (i + all.len() - 1) % all.len()
-        };
-        if let Some(kind) = all.get(i) {
+        if let Some(kind) = all.get(cycled(current, all.len(), direction)) {
             self.state.search.kind = *kind;
         }
         if !self.state.search.query.is_empty() {
@@ -111,63 +118,19 @@ impl App {
     }
 
     fn on_command(&mut self, code: KeyCode) {
+        let library = self.state.view == View::Library;
         match code {
-            KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('?') => self.state.show_help = true,
-            KeyCode::Char('/') => {
-                self.state.view = View::Search;
-                self.state.search.editing = true;
-                self.state.search.cursor = self.state.search.input.chars().count();
-            }
-            KeyCode::Tab if self.state.view == View::Library => self.cycle_section(true),
-            KeyCode::BackTab if self.state.view == View::Library => self.cycle_section(false),
-            KeyCode::Tab => self.cycle_kind(true),
-            KeyCode::BackTab => self.cycle_kind(false),
-            KeyCode::Char('4') => {
-                self.state.view = View::Library;
-                if self.state.library.items.is_none() && !self.state.library.loading {
-                    self.load_library();
-                }
-            }
-            KeyCode::Char('L') => self.open_account(),
-            KeyCode::Char('2') => self.state.view = View::Queue,
-            KeyCode::Char('3') => self.state.view = View::Lyrics,
-            KeyCode::Char('j') | KeyCode::Down => self.move_selection(true),
-            KeyCode::Char('k') | KeyCode::Up => self.move_selection(false),
-            KeyCode::Char('g') => self.jump(false),
-            KeyCode::Char('G') => self.jump(true),
+            KeyCode::Char(typed) => self.on_char(typed),
+            KeyCode::Tab if library => self.cycle_section(Direction::Forward),
+            KeyCode::BackTab if library => self.cycle_section(Direction::Backward),
+            KeyCode::Tab => self.cycle_kind(Direction::Forward),
+            KeyCode::BackTab => self.cycle_kind(Direction::Backward),
+            KeyCode::Down => self.move_selection(Direction::Forward),
+            KeyCode::Up => self.move_selection(Direction::Backward),
             KeyCode::Enter => self.activate(),
-            KeyCode::Char('a') => self.add_selected(),
-            KeyCode::Char('A') => self.add_all(),
-            KeyCode::Esc | KeyCode::Backspace if self.state.view == View::Browse => {
-                self.state.view = self.origin;
-            }
-            KeyCode::Esc | KeyCode::Backspace
-                if self.state.view == View::Search && self.state.search.results.is_some() =>
-            {
-                self.state.search.results = None;
-            }
-            KeyCode::Char('1') | KeyCode::Esc | KeyCode::Backspace => {
-                self.state.view = View::Search;
-            }
-            KeyCode::Char(' ') => self.toggle_pause(),
-            KeyCode::Char('n') => self.advance(false),
-            KeyCode::Char('p') => self.previous(),
+            KeyCode::Esc | KeyCode::Backspace => self.back(),
             KeyCode::Left => self.seek(-SEEK_SECS),
             KeyCode::Right => self.seek(SEEK_SECS),
-            KeyCode::Char('+' | '=') => self.volume(true),
-            KeyCode::Char('-') => self.volume(false),
-            KeyCode::Char('s') => {
-                let q = &mut self.state.queue;
-                q.shuffle = !q.shuffle;
-                q.reset_history();
-            }
-            KeyCode::Char('r') => self.cycle_repeat(),
-            KeyCode::Char('R') => self.radio_from_selection(),
-            KeyCode::Char('o') => self.state.queue.autoplay = !self.state.queue.autoplay,
-            KeyCode::Char('d') => self.remove_selected(),
-            KeyCode::Char('J') => self.move_selected(true),
-            KeyCode::Char('K') => self.move_selected(false),
             KeyCode::Home
             | KeyCode::End
             | KeyCode::PageUp
@@ -175,7 +138,6 @@ impl App {
             | KeyCode::Delete
             | KeyCode::Insert
             | KeyCode::F(_)
-            | KeyCode::Char(_)
             | KeyCode::Null
             | KeyCode::CapsLock
             | KeyCode::ScrollLock
@@ -189,6 +151,69 @@ impl App {
         }
     }
 
+    fn on_char(&mut self, typed: char) {
+        match typed {
+            'q' => self.quit = true,
+            '?' => self.state.show_help = true,
+            '/' => self.focus_search(),
+            '1' => self.state.view = View::Search,
+            '2' => self.state.view = View::Queue,
+            '3' => self.state.view = View::Lyrics,
+            '4' => self.open_library(),
+            'L' => self.open_account(),
+            'j' => self.move_selection(Direction::Forward),
+            'k' => self.move_selection(Direction::Backward),
+            'g' => self.jump(Edge::Top),
+            'G' => self.jump(Edge::Bottom),
+            'a' => self.add_selected(),
+            'A' => self.add_all(),
+            ' ' => self.toggle_pause(),
+            'n' => self.advance(Advance::Manual),
+            'p' => self.previous(),
+            '+' | '=' => self.volume(Direction::Forward),
+            '-' => self.volume(Direction::Backward),
+            's' => self.toggle_shuffle(),
+            'r' => self.cycle_repeat(),
+            'R' => self.radio_from_selection(),
+            'o' => self.state.queue.autoplay = !self.state.queue.autoplay,
+            'd' => self.remove_selected(),
+            'J' => self.move_selected(Direction::Forward),
+            'K' => self.move_selected(Direction::Backward),
+            _ => {}
+        }
+    }
+
+    fn back(&mut self) {
+        let state = &mut self.state;
+        if state.view == View::Browse {
+            state.view = self.origin;
+        } else if state.view == View::Search && state.search.results.is_some() {
+            state.search.results = None;
+        } else {
+            state.view = View::Search;
+        }
+    }
+
+    fn focus_search(&mut self) {
+        let state = &mut self.state;
+        state.view = View::Search;
+        state.search.editing = true;
+        state.search.cursor = state.search.input.chars().count();
+    }
+
+    fn open_library(&mut self) {
+        self.state.view = View::Library;
+        if self.state.library.items.is_none() && !self.state.library.loading {
+            self.load_library();
+        }
+    }
+
+    fn toggle_shuffle(&mut self) {
+        let queue = &mut self.state.queue;
+        queue.shuffle = !queue.shuffle;
+        queue.reset_history();
+    }
+
     fn open_account(&mut self) {
         self.state.account = Some(AccountPopup {
             list: ListState::default().with_selected(Some(0)),
@@ -198,8 +223,8 @@ impl App {
     }
 
     const fn cycle_repeat(&mut self) {
-        let q = &mut self.state.queue;
-        q.repeat = match q.repeat {
+        let queue = &mut self.state.queue;
+        queue.repeat = match queue.repeat {
             Repeat::Off => Repeat::All,
             Repeat::All => Repeat::One,
             Repeat::One => Repeat::Off,
@@ -211,99 +236,144 @@ impl App {
             .selected_track()
             .or_else(|| self.state.queue.current_track().cloned())
         {
-            self.start_radio(seed, true);
+            self.start_radio(seed, RadioMode::Replace);
         }
     }
 
     fn seek(&self, secs: i32) {
-        if let Some(p) = &self.player {
-            p.seek(secs);
+        if let Some(player) = &self.player {
+            player.seek(secs);
         }
     }
 
-    fn volume(&mut self, up: bool) {
-        let v = &mut self.state.playback.volume;
-        *v = if up {
-            (*v + VOLUME_STEP).min(100)
-        } else {
-            v.saturating_sub(VOLUME_STEP)
+    fn volume(&mut self, direction: Direction) {
+        let level = &mut self.state.playback.volume;
+        *level = match direction {
+            Direction::Forward => (*level + VOLUME_STEP).min(VOLUME_MAX),
+            Direction::Backward => level.saturating_sub(VOLUME_STEP),
         };
-        if let Some(p) = &self.player {
-            p.set_volume(*v);
+        if let Some(player) = &self.player {
+            player.set_volume(*level);
         }
     }
 
-    fn move_selection(&mut self, down: bool) {
-        let s = &mut self.state;
-        match s.view {
-            View::Search if s.search.results.is_none() => {
-                step(&mut s.recommended.list, s.recommended.tracks.len(), down);
-            }
+    fn move_selection(&mut self, direction: Direction) {
+        let state = &mut self.state;
+        match state.view {
+            View::Search if state.search.results.is_none() => step(
+                &mut state.recommended.list,
+                state.recommended.tracks.len(),
+                direction,
+            ),
             View::Search => step(
-                &mut s.search.list,
-                s.search.results.as_ref().map_or(0, SearchResults::len),
-                down,
+                &mut state.search.list,
+                state.search.results.as_ref().map_or(0, SearchResults::len),
+                direction,
             ),
             View::Library => step(
-                &mut s.library.list,
-                s.library.items.as_ref().map_or(0, SearchResults::len),
-                down,
+                &mut state.library.list,
+                state.library.items.as_ref().map_or(0, SearchResults::len),
+                direction,
             ),
-            View::Browse => step(&mut s.browse.list, s.browse.tracks.len(), down),
-            View::Queue => step(&mut s.queue.list, s.queue.tracks.len(), down),
+            View::Browse => step(&mut state.browse.list, state.browse.tracks.len(), direction),
+            View::Queue => step(&mut state.queue.list, state.queue.tracks.len(), direction),
             View::Lyrics => {
-                s.lyrics.scroll = if down {
-                    s.lyrics.scroll.saturating_add(1)
-                } else {
-                    s.lyrics.scroll.saturating_sub(1)
+                state.lyrics.scroll = match direction {
+                    Direction::Forward => state.lyrics.scroll.saturating_add(1),
+                    Direction::Backward => state.lyrics.scroll.saturating_sub(1),
                 };
             }
         }
     }
 
-    fn jump(&mut self, bottom: bool) {
-        let s = &mut self.state;
-        let (list, len) = match s.view {
-            View::Search if s.search.results.is_none() => {
-                (&mut s.recommended.list, s.recommended.tracks.len())
+    fn jump(&mut self, edge: Edge) {
+        let state = &mut self.state;
+        let (list, len) = match state.view {
+            View::Search if state.search.results.is_none() => {
+                (&mut state.recommended.list, state.recommended.tracks.len())
             }
             View::Search => (
-                &mut s.search.list,
-                s.search.results.as_ref().map_or(0, SearchResults::len),
+                &mut state.search.list,
+                state.search.results.as_ref().map_or(0, SearchResults::len),
             ),
             View::Library => (
-                &mut s.library.list,
-                s.library.items.as_ref().map_or(0, SearchResults::len),
+                &mut state.library.list,
+                state.library.items.as_ref().map_or(0, SearchResults::len),
             ),
-            View::Browse => (&mut s.browse.list, s.browse.tracks.len()),
-            View::Queue => (&mut s.queue.list, s.queue.tracks.len()),
+            View::Browse => (&mut state.browse.list, state.browse.tracks.len()),
+            View::Queue => (&mut state.queue.list, state.queue.tracks.len()),
             View::Lyrics => {
-                s.lyrics.scroll = if bottom { u16::MAX } else { 0 };
+                state.lyrics.scroll = if edge == Edge::Bottom { u16::MAX } else { 0 };
                 return;
             }
         };
-        list.select((len > 0).then(|| if bottom { len - 1 } else { 0 }));
+        list.select((len > 0).then(|| if edge == Edge::Bottom { len - 1 } else { 0 }));
     }
 
     pub(super) fn selected_track(&self) -> Option<Track> {
-        let s = &self.state;
-        match s.view {
-            View::Search if s.search.results.is_none() => s
+        let state = &self.state;
+        match state.view {
+            View::Search if state.search.results.is_none() => state
                 .recommended
                 .tracks
-                .get(s.recommended.list.selected()?)
+                .get(state.recommended.list.selected()?)
                 .cloned(),
-            View::Search => match (&s.search.results, s.search.list.selected()) {
-                (Some(SearchResults::Songs(v)), Some(i)) => v.get(i).cloned(),
+            View::Search => match (&state.search.results, state.search.list.selected()) {
+                (Some(SearchResults::Songs(songs)), Some(i)) => songs.get(i).cloned(),
                 _ => None,
             },
-            View::Library => match (&s.library.items, s.library.list.selected()) {
-                (Some(SearchResults::Songs(v)), Some(i)) => v.get(i).cloned(),
+            View::Library => match (&state.library.items, state.library.list.selected()) {
+                (Some(SearchResults::Songs(songs)), Some(i)) => songs.get(i).cloned(),
                 _ => None,
             },
-            View::Browse => s.browse.tracks.get(s.browse.list.selected()?).cloned(),
-            View::Queue => s.queue.tracks.get(s.queue.list.selected()?).cloned(),
+            View::Browse => state
+                .browse
+                .tracks
+                .get(state.browse.list.selected()?)
+                .cloned(),
+            View::Queue => state
+                .queue
+                .tracks
+                .get(state.queue.list.selected()?)
+                .cloned(),
             View::Lyrics => None,
+        }
+    }
+
+    pub(super) fn hovered(&self) -> Option<Hovered> {
+        let state = &self.state;
+        let (results, i) = match state.view {
+            View::Search => (state.search.results.as_ref(), state.search.list.selected()),
+            View::Library => (state.library.items.as_ref(), state.library.list.selected()),
+            View::Lyrics => return None,
+            View::Browse | View::Queue => return self.selected_track().map(Hovered::from),
+        };
+        let Some(results) = results else {
+            return self.selected_track().map(Hovered::from);
+        };
+        let i = i?;
+        match results {
+            SearchResults::Songs(songs) => songs.get(i).cloned().map(Hovered::from),
+            SearchResults::Albums(albums) => albums.get(i).map(|album| Hovered {
+                key: album.id.clone(),
+                title: album.title.clone(),
+                subtitle: album.artists.clone(),
+                cover_url: album.cover_url.clone(),
+            }),
+            SearchResults::Artists(artists) => artists.get(i).map(|artist| Hovered {
+                key: artist.id.clone(),
+                title: artist.name.clone(),
+                subtitle: artist
+                    .subscribers
+                    .map_or_else(String::new, |count| format!("{count} subscribers")),
+                cover_url: artist.cover_url.clone(),
+            }),
+            SearchResults::Playlists(playlists) => playlists.get(i).map(|playlist| Hovered {
+                key: playlist.id.clone(),
+                title: playlist.title.clone(),
+                subtitle: playlist.owner.clone().unwrap_or_default(),
+                cover_url: playlist.cover_url.clone(),
+            }),
         }
     }
 
@@ -314,10 +384,10 @@ impl App {
                     return;
                 };
                 let songs = self.state.recommended.tracks.clone();
-                self.play_song(songs, i, true);
+                self.play_song(songs, i, QueueMode::Replace);
             }
-            View::Search => self.activate_result(false),
-            View::Library => self.activate_result(true),
+            View::Search => self.activate_result(ResultsFrom::Search),
+            View::Library => self.activate_result(ResultsFrom::Library),
             View::Browse => {
                 let Some(i) = self.state.browse.list.selected() else {
                     return;
@@ -338,30 +408,37 @@ impl App {
         }
     }
 
-    fn activate_result(&mut self, library: bool) {
-        let (results, list) = if library {
-            (&self.state.library.items, &self.state.library.list)
-        } else {
-            (&self.state.search.results, &self.state.search.list)
+    fn activate_result(&mut self, from: ResultsFrom) {
+        let (results, list) = match from {
+            ResultsFrom::Library => (&self.state.library.items, &self.state.library.list),
+            ResultsFrom::Search => (&self.state.search.results, &self.state.search.list),
         };
         let Some(i) = list.selected() else {
             return;
         };
         let target = match results {
-            Some(SearchResults::Songs(v)) => {
-                let songs = v.clone();
-                self.play_song(songs, i, library);
+            Some(SearchResults::Songs(songs)) => {
+                let songs = songs.clone();
+                let mode = match from {
+                    ResultsFrom::Library => QueueMode::Replace,
+                    ResultsFrom::Search => QueueMode::AfterCurrent,
+                };
+                self.play_song(songs, i, mode);
                 return;
             }
-            Some(SearchResults::Albums(v)) => v
+            Some(SearchResults::Albums(albums)) => albums
                 .get(i)
-                .map(|a| (Source::Album, a.id.clone(), a.title.clone())),
-            Some(SearchResults::Artists(v)) => v
+                .map(|album| (Source::Album, album.id.clone(), album.title.clone())),
+            Some(SearchResults::Artists(artists)) => artists
                 .get(i)
-                .map(|a| (Source::Artist, a.id.clone(), a.name.clone())),
-            Some(SearchResults::Playlists(v)) => v
-                .get(i)
-                .map(|p| (Source::Playlist, p.id.clone(), p.title.clone())),
+                .map(|artist| (Source::Artist, artist.id.clone(), artist.name.clone())),
+            Some(SearchResults::Playlists(playlists)) => playlists.get(i).map(|playlist| {
+                (
+                    Source::Playlist,
+                    playlist.id.clone(),
+                    playlist.title.clone(),
+                )
+            }),
             None => None,
         };
         if let Some((source, id, title)) = target {
@@ -369,35 +446,32 @@ impl App {
         }
     }
 
-    fn play_song(&mut self, songs: Vec<Track>, i: usize, replace_queue: bool) {
-        let q = &mut self.state.queue;
-        let at = if replace_queue {
-            q.tracks = songs;
+    fn play_song(&mut self, songs: Vec<Track>, i: usize, mode: QueueMode) {
+        let queue = &mut self.state.queue;
+        let at = if mode == QueueMode::Replace {
+            queue.tracks = songs;
             i
         } else {
             let Some(track) = songs.into_iter().nth(i) else {
                 return;
             };
-            let at = q.current.map_or(q.tracks.len(), |c| c + 1);
-            q.tracks.insert(at, track);
+            let at = queue
+                .current
+                .map_or(queue.tracks.len(), |current| current + 1);
+            queue.tracks.insert(at, track);
             at
         };
-        q.reset_history();
+        queue.reset_history();
         self.play_index(at);
     }
 
-    fn cycle_section(&mut self, forward: bool) {
+    fn cycle_section(&mut self, direction: Direction) {
         let all = LibrarySection::ALL;
-        let i = all
+        let current = all
             .iter()
-            .position(|s| *s == self.state.library.section)
+            .position(|section| *section == self.state.library.section)
             .unwrap_or(0);
-        let i = if forward {
-            (i + 1) % all.len()
-        } else {
-            (i + all.len() - 1) % all.len()
-        };
-        if let Some(section) = all.get(i) {
+        if let Some(section) = all.get(cycled(current, all.len(), direction)) {
             self.state.library.section = *section;
         }
         self.load_library();
@@ -411,11 +485,11 @@ impl App {
         let rows = popup.sources.len() + usize::from(logged_in);
         match code {
             KeyCode::Esc | KeyCode::Char('q') => self.state.account = None,
-            KeyCode::Char('j') | KeyCode::Down => step(&mut popup.list, rows, true),
-            KeyCode::Char('k') | KeyCode::Up => step(&mut popup.list, rows, false),
+            KeyCode::Char('j') | KeyCode::Down => step(&mut popup.list, rows, Direction::Forward),
+            KeyCode::Char('k') | KeyCode::Up => step(&mut popup.list, rows, Direction::Backward),
             KeyCode::Enter if !popup.busy => {
                 if let Some(i) = popup.list.selected() {
-                    match popup.sources.get(i).map(|s| s.arg.clone()) {
+                    match popup.sources.get(i).map(|source| source.arg.clone()) {
                         Some(arg) => {
                             popup.busy = true;
                             self.login(arg);
@@ -459,9 +533,9 @@ impl App {
 
     fn add_selected(&mut self) {
         match self.selected_track() {
-            Some(t) if self.state.view != View::Queue => {
-                self.toast(ToastLevel::Info, format!("Queued {}", t.title));
-                self.state.queue.tracks.push(t);
+            Some(track) if self.state.view != View::Queue => {
+                self.toast(ToastLevel::Info, format!("Queued {}", track.title));
+                self.state.queue.tracks.push(track);
             }
             Some(_) => {}
             None => self.toast(ToastLevel::Info, "Open it and add its songs"),
@@ -470,8 +544,8 @@ impl App {
 
     fn add_all(&mut self) {
         if self.state.view == View::Browse {
-            let n = self.enqueue(self.state.browse.tracks.clone());
-            self.toast(ToastLevel::Info, format!("Queued {n} tracks"));
+            let count = self.enqueue(self.state.browse.tracks.clone());
+            self.toast(ToastLevel::Info, format!("Queued {count} tracks"));
         }
     }
 
@@ -500,12 +574,15 @@ impl App {
         }
     }
 
-    fn move_selected(&mut self, down: bool) {
+    fn move_selected(&mut self, direction: Direction) {
         if self.state.view != View::Queue {
             return;
         }
         if let Some(i) = self.state.queue.list.selected()
-            && let Some(j) = self.state.queue.move_track(i, down)
+            && let Some(j) = self
+                .state
+                .queue
+                .move_track(i, direction == Direction::Forward)
         {
             self.state.queue.list.select(Some(j));
         }

@@ -25,6 +25,29 @@ const ATTACK: f32 = 0.65;
 const GRAVITY: f32 = 7.0;
 const FRAGSIZE_BYTES: u32 = 2048;
 
+const HANN_COEFF: f32 = 0.5;
+const HANN_PEAK_DIVISOR: f32 = 4.0;
+const TILT_REFERENCE_HZ: f32 = 1000.0;
+const SILENCE_EPSILON: f32 = 1e-9;
+const DB_PER_DECADE_AMPLITUDE: f32 = 20.0;
+const MIN_FRAME_DT_S: f32 = 0.001;
+const MAX_FRAME_DT_S: f32 = 0.25;
+const BEAT_RATE: f32 = 7.5;
+const BEAT_SHARPNESS: i32 = 3;
+const WAVE_FREQ_A: f32 = 9.0;
+const WAVE_SPEED_A: f32 = 2.3;
+const WAVE_FREQ_B: f32 = 5.0;
+const WAVE_SPEED_B: f32 = 1.1;
+const WAVE_LEVEL: f32 = 0.25;
+const WAVE_BASE: f32 = 0.3;
+const SHIMMER_FREQ: f32 = 23.0;
+const SHIMMER_SPEED: f32 = 5.7;
+const SHIMMER_LEVEL: f32 = 0.08;
+const BODY_LEVEL: f32 = 0.55;
+const BODY_TILT: f32 = 0.65;
+const KICK_FALLOFF: f32 = 3.0;
+const KICK_LEVEL: f32 = 0.35;
+
 #[expect(clippy::cast_precision_loss, reason = "small counts")]
 const fn f(i: usize) -> f32 {
     i as f32
@@ -54,8 +77,8 @@ impl Ring {
 
     fn latest(&self, out: &mut [f32; FFT_SIZE]) {
         let (newer, older) = self.buf.split_at(self.pos);
-        for (o, &s) in out.iter_mut().zip(older.iter().chain(newer).skip(FFT_SIZE)) {
-            *o = s;
+        for (slot, &sample) in out.iter_mut().zip(older.iter().chain(newer).skip(FFT_SIZE)) {
+            *slot = sample;
         }
     }
 }
@@ -95,10 +118,10 @@ fn capture(shared: &Arc<Shared>) {
     // The owning Visualizer holds the only other Arc, so a count of 1 means it was dropped.
     while Arc::strong_count(shared) > 1 && stream.read(&mut bytes).is_ok() {
         let mut ring = shared.ring.lock().unwrap_or_else(PoisonError::into_inner);
-        for &[a, b, c, d, e, g, h, i] in bytes.as_chunks::<8>().0 {
-            let l = f32::from_ne_bytes([a, b, c, d]);
-            let r = f32::from_ne_bytes([e, g, h, i]);
-            ring.push(l.midpoint(r));
+        for &[l0, l1, l2, l3, r0, r1, r2, r3] in bytes.as_chunks::<8>().0 {
+            let left = f32::from_ne_bytes([l0, l1, l2, l3]);
+            let right = f32::from_ne_bytes([r0, r1, r2, r3]);
+            ring.push(left.midpoint(right));
         }
     }
     shared.live.store(false, Ordering::Relaxed);
@@ -124,7 +147,7 @@ impl Analyzer {
     fn new() -> Self {
         let fft = FftPlanner::new().plan_fft_forward(FFT_SIZE);
         let window = (0..FFT_SIZE)
-            .map(|i| 0.5 * (1.0 - (TAU * f(i) / f(FFT_SIZE - 1)).cos()))
+            .map(|i| HANN_COEFF * (1.0 - (TAU * f(i) / f(FFT_SIZE - 1)).cos()))
             .collect();
         Self {
             scratch: vec![Complex::default(); fft.get_inplace_scratch_len()],
@@ -137,16 +160,16 @@ impl Analyzer {
         }
     }
 
-    fn layout(&mut self, n: usize) {
+    fn layout(&mut self, count: usize) {
         let ratio = F_MAX / F_MIN;
-        let edge = |k: usize| F_MIN * ratio.powf(f(k) / f(n));
+        let edge = |k: usize| F_MIN * ratio.powf(f(k) / f(count));
         self.bands.clear();
-        self.bands.extend((0..n).map(|k| {
-            let (lo, hi) = (edge(k), edge(k + 1));
+        self.bands.extend((0..count).map(|band| {
+            let (lo, hi) = (edge(band), edge(band + 1));
             Band {
                 lo: lo / BIN_HZ,
                 hi: hi / BIN_HZ,
-                tilt_db: TILT_DB_PER_OCTAVE * ((lo * hi).sqrt() / 1000.0).log2(),
+                tilt_db: TILT_DB_PER_OCTAVE * ((lo * hi).sqrt() / TILT_REFERENCE_HZ).log2(),
             }
         }));
     }
@@ -155,55 +178,62 @@ impl Analyzer {
         if self.bands.len() != out.len() {
             self.layout(out.len());
         }
-        for ((c, &w), &s) in self
+        for ((cell, &weight), &sample) in self
             .buf
             .iter_mut()
             .zip(&self.window)
             .zip(self.samples.iter())
         {
-            *c = Complex::new(s * w, 0.0);
+            *cell = Complex::new(sample * weight, 0.0);
         }
         self.fft
             .process_with_scratch(&mut self.buf, &mut self.scratch);
 
         // A full-scale sine under a Hann window peaks at FFT_SIZE / 4, so scale by its inverse.
-        let norm = 4.0 / f(FFT_SIZE);
+        let norm = HANN_PEAK_DIVISOR / f(FFT_SIZE);
         let last = FFT_SIZE / 2 - 1;
         let mag = |i: usize| self.buf.get(i.min(last)).map_or(0.0, |c| c.norm() * norm);
         let mut frame_peak = f32::MIN;
-        for (o, b) in out.iter_mut().zip(&self.bands) {
-            let m = if b.hi - b.lo < 1.0 {
-                let c = (b.lo * b.hi).sqrt();
-                let i = idx(c);
-                let t = c - f(i);
-                mag(i).mul_add(1.0 - t, mag(i + 1) * t)
+        for (slot, band) in out.iter_mut().zip(&self.bands) {
+            let magnitude = if band.hi - band.lo < 1.0 {
+                let centre = (band.lo * band.hi).sqrt();
+                let i = idx(centre);
+                let frac = centre - f(i);
+                mag(i).mul_add(1.0 - frac, mag(i + 1) * frac)
             } else {
-                (idx(b.lo.ceil())..=idx(b.hi)).map(mag).fold(0.0, f32::max)
+                (idx(band.lo.ceil())..=idx(band.hi))
+                    .map(mag)
+                    .fold(0.0, f32::max)
             };
-            *o = 20.0_f32.mul_add((m + 1e-9).log10(), b.tilt_db);
-            frame_peak = frame_peak.max(*o);
+            *slot = DB_PER_DECADE_AMPLITUDE
+                .mul_add((magnitude + SILENCE_EPSILON).log10(), band.tilt_db);
+            frame_peak = frame_peak.max(*slot);
         }
         self.peak_db = frame_peak
             .max(PEAK_DECAY_DB_PER_S.mul_add(-dt, self.peak_db))
             .max(PEAK_FLOOR_DB);
         let floor = self.peak_db - RANGE_DB;
-        for o in out.iter_mut() {
-            *o = ((*o - floor) / RANGE_DB).clamp(0.0, 1.0);
+        for slot in out.iter_mut() {
+            *slot = ((*slot - floor) / RANGE_DB).clamp(0.0, 1.0);
         }
     }
 }
 
-fn synthetic(t: f32, out: &mut [f32]) {
-    let n = f(out.len().max(1));
-    let beat = (t * 7.5).sin().max(0.0).powi(3);
-    for (i, o) in out.iter_mut().enumerate() {
-        let x = f(i) / n;
-        let wave = x.mul_add(9.0, t * 2.3).sin() * x.mul_add(-5.0, t * 1.1).sin();
-        let shimmer = x.mul_add(23.0, t * 5.7).sin();
-        let body = 0.55 * 0.65_f32.mul_add(-x, 1.0);
-        let kick = beat * x.mul_add(-3.0, 1.0).max(0.0) * 0.35;
-        *o = shimmer
-            .mul_add(0.08, wave.mul_add(0.25, 0.3).mul_add(body, kick))
+fn synthetic(time: f32, out: &mut [f32]) {
+    let len = f(out.len().max(1));
+    let beat = (time * BEAT_RATE).sin().max(0.0).powi(BEAT_SHARPNESS);
+    for (i, slot) in out.iter_mut().enumerate() {
+        let x = f(i) / len;
+        let wave = x.mul_add(WAVE_FREQ_A, time * WAVE_SPEED_A).sin()
+            * x.mul_add(-WAVE_FREQ_B, time * WAVE_SPEED_B).sin();
+        let shimmer = x.mul_add(SHIMMER_FREQ, time * SHIMMER_SPEED).sin();
+        let body = BODY_LEVEL * BODY_TILT.mul_add(-x, 1.0);
+        let kick = beat * x.mul_add(-KICK_FALLOFF, 1.0).max(0.0) * KICK_LEVEL;
+        *slot = shimmer
+            .mul_add(
+                SHIMMER_LEVEL,
+                wave.mul_add(WAVE_LEVEL, WAVE_BASE).mul_add(body, kick),
+            )
             .clamp(0.0, 1.0);
     }
 }
@@ -261,12 +291,12 @@ impl Visualizer {
         let dt = now
             .duration_since(self.last)
             .as_secs_f32()
-            .clamp(0.001, 0.25);
+            .clamp(MIN_FRAME_DT_S, MAX_FRAME_DT_S);
         self.last = now;
-        let n = out.len();
-        self.target.resize(n, 0.0);
-        self.level.resize(n, 0.0);
-        self.velocity.resize(n, 0.0);
+        let len = out.len();
+        self.target.resize(len, 0.0);
+        self.level.resize(len, 0.0);
+        self.velocity.resize(len, 0.0);
 
         if !playing {
             self.target.fill(0.0);
@@ -284,20 +314,20 @@ impl Visualizer {
             );
         }
 
-        for (((o, &t), l), v) in out
+        for (((slot, &goal), level), velocity) in out
             .iter_mut()
             .zip(&self.target)
             .zip(&mut self.level)
             .zip(&mut self.velocity)
         {
-            if t >= *l {
-                *l = (t - *l).mul_add(ATTACK, *l);
-                *v = 0.0;
+            if goal >= *level {
+                *level = (goal - *level).mul_add(ATTACK, *level);
+                *velocity = 0.0;
             } else {
-                *v = GRAVITY.mul_add(dt, *v);
-                *l = (-*v).mul_add(dt, *l).max(t);
+                *velocity = GRAVITY.mul_add(dt, *velocity);
+                *level = (-*velocity).mul_add(dt, *level).max(goal);
             }
-            *o = l.clamp(0.0, 1.0);
+            *slot = level.clamp(0.0, 1.0);
         }
     }
 }
@@ -306,26 +336,26 @@ impl Visualizer {
 mod tests {
     use super::*;
 
-    fn sine_targets(n: usize, hz: f32) -> Vec<f32> {
-        let mut a = Analyzer::new();
-        for (i, s) in a.samples.iter_mut().enumerate() {
-            *s = 0.5 * (TAU * hz * f(i) / 44_100.0).sin();
+    fn sine_targets(bands: usize, hz: f32) -> Vec<f32> {
+        let mut analyzer = Analyzer::new();
+        for (i, sample) in analyzer.samples.iter_mut().enumerate() {
+            *sample = 0.5 * (TAU * hz * f(i) / 44_100.0).sin();
         }
-        let mut out = vec![0.0; n];
-        a.analyze(&mut out, 1.0 / 30.0);
+        let mut out = vec![0.0; bands];
+        analyzer.analyze(&mut out, 1.0 / 30.0);
         out
     }
 
     #[test]
     fn sine_peaks_in_expected_band() {
-        let n = 32;
-        let out = sine_targets(n, 1000.0);
+        let bands = 32;
+        let out = sine_targets(bands, 1000.0);
         let peak = out
             .iter()
             .enumerate()
             .max_by(|a, b| a.1.total_cmp(b.1))
             .map_or(usize::MAX, |(i, _)| i);
-        let expected = idx(f(n) * (1000.0_f32 / F_MIN).ln() / (F_MAX / F_MIN).ln());
+        let expected = idx(f(bands) * (1000.0_f32 / F_MIN).ln() / (F_MAX / F_MIN).ln());
         assert!(
             peak.abs_diff(expected) <= 1,
             "peak {peak}, expected {expected}"
@@ -338,9 +368,9 @@ mod tests {
 
     #[test]
     fn any_length_is_covered() {
-        for n in 1..=128 {
-            let out = sine_targets(n, 440.0);
-            assert_eq!(out.len(), n);
+        for bands in 1..=128 {
+            let out = sine_targets(bands, 440.0);
+            assert_eq!(out.len(), bands);
             assert!(out.iter().all(|v| (0.0..=1.0).contains(v)));
         }
     }

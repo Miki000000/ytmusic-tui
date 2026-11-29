@@ -1,10 +1,16 @@
-cognitive-complexity-threshold = 20
-too-many-lines-threshold = 80
+too-many-lines-threshold = 50
 too-many-arguments-threshold = 5
 type-complexity-threshold = 200
 avoid-breaking-exported-api = false
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+# ".." keeps clippy's defaults (foo, baz, quux)
+disallowed-names = [
+    "..",
+    "tmp", "temp", "val", "res", "ret", "obj", "info",
+    "tmp1", "tmp2", "temp1", "temp2", "val1", "val2", "res1", "res2",
+    "ret1", "ret2", "obj1", "obj2", "item1", "item2", "data1", "data2",
+]
 disallowed-methods = [
     { path = "std::thread::sleep", reason = "blocks the thread; use tokio::time::sleep, or #[expect] on a dedicated std::thread" },
     { path = "std::process::exit", reason = "skips terminal restore and destructors; return from main instead" },

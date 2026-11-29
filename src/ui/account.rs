@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph, Wrap
 use super::theme::{
     self, BASE, GREEN, MAUVE, PEACH, PINK, RED, SKY, SUBTEXT, SURFACE, TEXT, YELLOW, bold, dim, fg,
 };
-use crate::state::{AuthStatus, State};
+use crate::state::{AccountPopup, AuthStatus, State};
 
 const NOTE: &str = "Uses your browser's YouTube Music session (yt-dlp). Make sure you're signed in at music.youtube.com";
 
@@ -23,6 +23,11 @@ fn brand(arg: &str) -> theme::Rgb {
     }
 }
 
+const POPUP_WIDTH: u16 = 64;
+const NOTE_WIDE_MIN_WIDTH: u16 = 60;
+const NOTE_NARROW_HEIGHT: u16 = 3;
+const CHROME_HEIGHT: u16 = 7;
+
 pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     let auth = state.auth;
     let tick = state.tick;
@@ -33,10 +38,14 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     let hint_h = u16::from(acc.sources.is_empty()) * 2;
     let rows = acc.sources.len() + usize::from(logged_in);
     let list_h = u16::try_from(rows).unwrap_or(0);
-    let w = 64.min(area.width);
-    let note_h = if w >= 60 { 2 } else { 3 };
-    let h = (list_h + hint_h + note_h + 7).min(area.height);
-    let rect = area.centered(Constraint::Length(w), Constraint::Length(h));
+    let width = POPUP_WIDTH.min(area.width);
+    let note_h = if width >= NOTE_WIDE_MIN_WIDTH {
+        2
+    } else {
+        NOTE_NARROW_HEIGHT
+    };
+    let height = (list_h + hint_h + note_h + CHROME_HEIGHT).min(area.height);
+    let rect = area.centered(Constraint::Length(width), Constraint::Length(height));
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(fg(PINK))
@@ -89,40 +98,44 @@ fn option_rows(frame: &mut Frame<'_>, body: Rect, state: &mut State, logged_in: 
             Span::styled(format!("Importing cookies from {name}…"), fg(TEXT)),
         ]);
         frame.render_widget(Paragraph::new(line), body);
-    } else {
-        let [hint, body] =
-            Layout::vertical([Constraint::Length(hint_h), Constraint::Min(0)]).areas(body);
-        if hint_h > 0 {
-            let msg = "No browser found. Use: ytmusic-tui login --cookies <file>";
-            frame.render_widget(
-                Paragraph::new(msg)
-                    .style(fg(YELLOW))
-                    .wrap(Wrap { trim: true }),
-                hint,
-            );
-        }
-        let mut items: Vec<ListItem<'_>> = acc
-            .sources
-            .iter()
-            .map(|src| {
-                ListItem::new(Line::from(vec![
-                    Span::styled("◉ ", fg(brand(&src.arg))),
-                    Span::styled(src.label.clone(), fg(TEXT)),
-                ]))
-            })
-            .collect();
-        if logged_in {
-            items.push(ListItem::new(Line::from(vec![
-                Span::styled("⏻ ", fg(RED)),
-                Span::styled("Log out", bold(RED)),
-            ])));
-        }
-        let list = List::new(items)
-            .highlight_style(Style::new().bg(theme::color(BASE)).bold())
-            .highlight_symbol(Line::styled("▌ ", fg(MAUVE)));
-        let Some(list_state) = state.account.as_mut().map(|a| &mut a.list) else {
-            return;
-        };
-        frame.render_stateful_widget(list, body, list_state);
+        return;
     }
+    let [hint, body] =
+        Layout::vertical([Constraint::Length(hint_h), Constraint::Min(0)]).areas(body);
+    if hint_h > 0 {
+        let msg = "No browser found. Use: ytmusic-tui login --cookies <file>";
+        frame.render_widget(
+            Paragraph::new(msg)
+                .style(fg(YELLOW))
+                .wrap(Wrap { trim: true }),
+            hint,
+        );
+    }
+    let list = source_list(acc, logged_in);
+    let Some(list_state) = state.account.as_mut().map(|a| &mut a.list) else {
+        return;
+    };
+    frame.render_stateful_widget(list, body, list_state);
+}
+
+fn source_list(acc: &AccountPopup, logged_in: bool) -> List<'static> {
+    let mut items: Vec<ListItem<'static>> = acc
+        .sources
+        .iter()
+        .map(|src| {
+            ListItem::new(Line::from(vec![
+                Span::styled("◉ ", fg(brand(&src.arg))),
+                Span::styled(src.label.clone(), fg(TEXT)),
+            ]))
+        })
+        .collect();
+    if logged_in {
+        items.push(ListItem::new(Line::from(vec![
+            Span::styled("⏻ ", fg(RED)),
+            Span::styled("Log out", bold(RED)),
+        ])));
+    }
+    List::new(items)
+        .highlight_style(Style::new().bg(theme::color(BASE)).bold())
+        .highlight_symbol(Line::styled("▌ ", fg(MAUVE)))
 }

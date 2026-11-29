@@ -9,6 +9,10 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+const CONNECT_ATTEMPTS: u32 = 50;
+const CONNECT_RETRY: Duration = Duration::from_millis(100);
+const OBSERVED: [(u8, &str); 3] = [(1, "time-pos"), (2, "duration"), (3, "pause")];
+
 #[derive(Debug)]
 pub enum PlayerEvent {
     Position(Duration),
@@ -96,11 +100,11 @@ impl Drop for Player {
 }
 
 async fn connect(socket: &PathBuf) -> Option<UnixStream> {
-    for _ in 0..50 {
+    for _ in 0..CONNECT_ATTEMPTS {
         if let Ok(stream) = UnixStream::connect(socket).await {
             return Some(stream);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(CONNECT_RETRY).await;
     }
     None
 }
@@ -116,7 +120,7 @@ async fn run(
     };
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
-    for (id, name) in [(1, "time-pos"), (2, "duration"), (3, "pause")] {
+    for (id, name) in OBSERVED {
         let line = json!({ "command": ["observe_property", id, name] }).to_string();
         if write
             .write_all(format!("{line}\n").as_bytes())
@@ -146,16 +150,16 @@ async fn run(
     drop(events.send(PlayerEvent::Died));
 }
 
-fn secs(v: &Value) -> Option<Duration> {
-    Duration::try_from_secs_f64(v.as_f64()?).ok()
+fn secs(value: &Value) -> Option<Duration> {
+    Duration::try_from_secs_f64(value.as_f64()?).ok()
 }
 
 fn parse(line: &str) -> Option<PlayerEvent> {
-    let v: Value = serde_json::from_str(line).ok()?;
-    match v.get("event")?.as_str()? {
+    let message: Value = serde_json::from_str(line).ok()?;
+    match message.get("event")?.as_str()? {
         "property-change" => {
-            let data = v.get("data")?;
-            match v.get("name")?.as_str()? {
+            let data = message.get("data")?;
+            match message.get("name")?.as_str()? {
                 "time-pos" => secs(data).map(PlayerEvent::Position),
                 "duration" => secs(data).map(PlayerEvent::Length),
                 "pause" => data.as_bool().map(PlayerEvent::Paused),
@@ -163,10 +167,11 @@ fn parse(line: &str) -> Option<PlayerEvent> {
             }
         }
         "playback-restart" => Some(PlayerEvent::Restarted),
-        "end-file" => match v.get("reason")?.as_str()? {
+        "end-file" => match message.get("reason")?.as_str()? {
             "eof" => Some(PlayerEvent::Ended),
             "error" => Some(PlayerEvent::Failed(
-                v.get("file_error")
+                message
+                    .get("file_error")
                     .and_then(Value::as_str)
                     .unwrap_or("playback failed")
                     .to_owned(),
