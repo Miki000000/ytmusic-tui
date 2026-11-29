@@ -211,7 +211,19 @@ pub async fn ensure() -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::{expected_checksum, install};
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_dir_all(&self.0) {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
+        }
+    }
 
     #[test]
     fn finds_the_checksum_of_one_asset() {
@@ -224,14 +236,19 @@ mod tests {
             expected_checksum(sums, "yt-dlp_macos").unwrap_or_default(),
             "ccc"
         );
-        assert!(expected_checksum(sums, "yt-dlp_win.exe").is_err());
+        let error = expected_checksum(sums, "yt-dlp_win.exe").expect_err("not listed");
+        assert!(error.to_string().contains("yt-dlp_win.exe"));
     }
 
     #[test]
     fn install_rejects_a_bad_checksum_and_leaves_no_binary() {
-        let dir = std::env::temp_dir().join(format!("ytmusic-tui-test-{}", std::process::id()));
-        let path = dir.join("yt-dlp");
-        assert!(install(&path, b"payload", "deadbeef").is_err());
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "install_rejects_a_bad_checksum_and_leaves_no_binary-{}",
+            std::process::id()
+        )));
+        let path = dir.0.join("yt-dlp");
+        let error = install(&path, b"payload", "deadbeef").expect_err("bad checksum");
+        assert!(error.to_string().contains("checksum mismatch"));
         assert!(!path.exists());
     }
 }

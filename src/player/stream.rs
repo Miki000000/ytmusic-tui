@@ -373,8 +373,8 @@ mod tests {
             shared.push(3, b"def");
         });
         let mut all = Vec::new();
-        assert!(reader.read_to_end(&mut all).is_ok());
-        assert!(writer.join().is_ok());
+        assert_eq!(reader.read_to_end(&mut all).expect("all bytes arrive"), 6);
+        writer.join().expect("writer finishes");
         assert_eq!(all, b"abcdef");
         assert_eq!(reader.seek(SeekFrom::End(-2)).unwrap_or_default(), 4);
     }
@@ -383,8 +383,9 @@ mod tests {
     fn dropping_the_stream_unblocks_readers() {
         let stream = stream(10, b"ab");
         let mut reader = stream.reader_from_start();
-        assert!(reader.read(&mut [0_u8; 2]).is_ok());
+        assert_eq!(reader.read(&mut [0_u8; 2]).expect("head is buffered"), 2);
         drop(stream);
-        assert!(reader.read(&mut [0_u8; 4]).is_err());
+        let error = reader.read(&mut [0_u8; 4]).expect_err("cancelled");
+        assert_eq!(error.to_string(), "playback cancelled");
     }
 }

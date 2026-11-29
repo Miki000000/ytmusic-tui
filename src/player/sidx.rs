@@ -164,10 +164,7 @@ mod tests {
         let init_len = file.len();
         let index_box = sidx(&[(100, 5000), (200, 5000), (300, 2500)]);
         file.extend(&index_box);
-        let index = parse(&file);
-        let Some(index) = index else {
-            return;
-        };
+        let index = parse(&file).expect("index parsed");
         assert_eq!(index.init_len, u64::try_from(init_len).unwrap_or_default());
         let first = u64::try_from(file.len()).unwrap_or_default();
         let offsets: Vec<u64> = index.fragments.iter().map(|f| f.offset).collect();
