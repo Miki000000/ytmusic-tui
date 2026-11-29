@@ -1,4 +1,4 @@
-//@ rules: blocking-in-async, blocking-fs-probe, blocking-transitive
+//@ rules: blocking-in-async, blocking-fs-probe, blocking-transitive, unanalyzable-macro
 //@ file: src/store.rs
 pub fn load() -> String {
     std::fs::read_to_string("x").unwrap_or_default()
@@ -36,7 +36,7 @@ fn ring_back() {
 }
 
 fn leaf() {
-    if path.is_dir() {}
+    std::fs::read(p);
 }
 
 //@ file: src/app.rs
@@ -128,7 +128,7 @@ async fn macros() {
     join!(async { fs::read(p) }); //~ blocking-in-async
     assert!(std::fs::read(p).is_ok()); //~ blocking-in-async
     json!({ "a": 1 });
-    tokio::select! { _ = tick() => HashMap::<K, V>::new() } //~ blocking-in-async
+    tokio::select! { _ = tick() => HashMap::<K, V>::new() } //~ unanalyzable-macro
 }
 
 async fn macro_paths_use_the_callers_scope() {

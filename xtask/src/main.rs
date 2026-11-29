@@ -1,3 +1,4 @@
+// lint-allow(blanket-expect): binary crate exposes no public API
 #![expect(missing_docs, reason = "binary crate has no public API")]
 
 mod lint;
@@ -56,15 +57,7 @@ fn unmatched_scopes(files: &[(String, String)]) -> Vec<&'static str> {
     lint::SCOPED_PATHS
         .iter()
         .copied()
-        .filter(|scope| {
-            !files.iter().any(|(rel, _)| {
-                if scope.ends_with('/') {
-                    rel.starts_with(scope)
-                } else {
-                    rel == scope
-                }
-            })
-        })
+        .filter(|scope| !files.iter().any(|(rel, _)| lint::in_scope(rel, scope)))
         .collect()
 }
 
@@ -103,7 +96,8 @@ fn run_lint(files: &[(String, String)]) -> std::io::Result<ExitCode> {
     })
 }
 
-/// Counts one rule's findings by file and by message, to size a rule before adding it.
+/// Counts one rule's findings by file and by message, to size a rule before adding it, then
+/// lists the `lint-allow`s for it, since a rule that is mostly allowed is not really enforced.
 fn run_measure(files: &[(String, String)], rule: &str) -> std::io::Result<ExitCode> {
     let mut by_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_msg: BTreeMap<String, usize> = BTreeMap::new();
@@ -127,6 +121,19 @@ fn run_measure(files: &[(String, String)], rule: &str) -> std::io::Result<ExitCo
     for (msg, count) in ranked {
         writeln!(out, "  {count:>4}  {msg}")?;
     }
+    let allows: Vec<(&String, lint::Allow)> = files
+        .iter()
+        .flat_map(|(rel, text)| {
+            lint::allows(text)
+                .into_iter()
+                .map(move |allow| (rel, allow))
+        })
+        .filter(|(_, allow)| allow.rule == rule)
+        .collect();
+    writeln!(out, "lint-allow({rule}): {} allow(s)", allows.len())?;
+    for (rel, allow) in allows {
+        writeln!(out, "  {rel}:{}: {}", allow.line, allow.reason)?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -134,11 +141,17 @@ fn main() -> std::io::Result<ExitCode> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let command = args.first().map(String::as_str);
-    if !matches!(command, Some("lint" | "measure")) {
+    let rule = args.get(1).map(String::as_str);
+    let valid_rule = rule.is_some_and(lint::is_rule);
+    if !(command == Some("lint") || command == Some("measure") && valid_rule) {
+        let complaint = match (command, rule) {
+            (Some("measure"), Some(rule)) => format!("unknown rule `{rule}`\n"),
+            _ => String::new(),
+        };
         writeln!(
             std::io::stderr(),
-            "usage: cargo xtask lint | cargo xtask measure <rule>\nrules: {}",
-            lint::RULES.join(", ")
+            "{complaint}usage: cargo xtask lint | cargo xtask measure <rule>\nrules: {}",
+            lint::rule_names().collect::<Vec<_>>().join(", ")
         )?;
         return Ok(ExitCode::from(2));
     }
@@ -152,7 +165,7 @@ fn main() -> std::io::Result<ExitCode> {
         )?;
         return Ok(ExitCode::from(2));
     }
-    match args.get(1) {
+    match rule {
         Some(rule) if command == Some("measure") => run_measure(&files, rule),
         _ => run_lint(&files),
     }
@@ -178,6 +191,8 @@ mod tests {
             "src/ui/lists.rs",
             "src/state.rs",
             "src/model.rs",
+            "src/app.rs",
+            "src/main.rs",
         ]);
         assert!(unmatched_scopes(&all).is_empty(), "every scope matches");
         let renamed = present(&[
@@ -186,10 +201,17 @@ mod tests {
             "src/ui.rs",
             "src/state.rs",
             "src/model.rs",
+            "src/app/mod_less.rs",
         ]);
         assert_eq!(
             unmatched_scopes(&renamed),
-            ["src/auth.rs", "src/app/prefetch.rs", "src/ui/"]
+            [
+                "src/auth.rs",
+                "src/app/prefetch.rs",
+                "src/ui/",
+                "src/app.rs",
+                "src/main.rs"
+            ]
         );
     }
 }

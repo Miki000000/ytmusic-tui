@@ -1,9 +1,10 @@
 use std::path::Path;
 
-use ra_ap_syntax::ast::{self, AstNode as _, HasAttrs as _};
+use ra_ap_syntax::ast::{self, AstNode as _};
 use ra_ap_syntax::{SyntaxKind, SyntaxNode};
 
 use super::Cx;
+use super::attrs;
 use super::macros::{self, Body};
 use super::paths::Uses;
 
@@ -53,7 +54,10 @@ fn scan_tree(cx: &mut Cx<'_>, root: &SyntaxNode, scan: Scan<'_>) {
         cx.at(
             (scan.map)(literal.syntax().text_range().start().into()),
             RULE,
-            format!("magic number `{}` in `{context}`", literal.syntax().text()),
+            format!(
+                "magic number `{}` in `{context}` has no name and cannot be tuned in one place; extract a `const` named for what the value means",
+                literal.syntax().text()
+            ),
         );
     }
     for mac in root.descendants().filter_map(ast::MacroCall::cast) {
@@ -96,7 +100,7 @@ fn exempt(node: &SyntaxNode, scan: Scan<'_>) -> bool {
     let mut in_test = false;
     for ancestor in context {
         named |= NAMED_CONTEXTS.contains(&ancestor.kind());
-        in_test |= is_test_item(&ancestor);
+        in_test |= attrs::attrs_of(&ancestor).any(|attr| attrs::is_test_attr(&attr));
     }
     let repeat_len = node.parent().is_some_and(|parent| {
         parent.kind() == SyntaxKind::ARRAY_EXPR
@@ -106,19 +110,6 @@ fn exempt(node: &SyntaxNode, scan: Scan<'_>) -> bool {
                 .any(|element| element.kind() == SyntaxKind::SEMICOLON)
     });
     named || repeat_len || in_test || named_by_callee(node, scan)
-}
-
-fn is_test_item(node: &SyntaxNode) -> bool {
-    let attrs: Vec<String> = ast::Fn::cast(node.clone())
-        .map(|item| item.attrs().map(|attr| attr.syntax().to_string()).collect())
-        .or_else(|| {
-            ast::Module::cast(node.clone())
-                .map(|item| item.attrs().map(|attr| attr.syntax().to_string()).collect())
-        })
-        .unwrap_or_default();
-    attrs
-        .iter()
-        .any(|attr| attr == "#[test]" || attr == "#[cfg(test)]")
 }
 
 /// `.mode(0o600)` is checked by the credential rules, and a `Constraint::*` layout reads as a

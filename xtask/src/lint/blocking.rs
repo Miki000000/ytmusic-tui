@@ -2,6 +2,7 @@ use ra_ap_syntax::ast::{self, AstNode as _};
 use ra_ap_syntax::{SyntaxKind, SyntaxNode, WalkEvent};
 
 use super::Cx;
+use super::flow;
 use super::macros::{self, Body};
 use super::paths::Uses;
 use super::project::{FileFacts, FileOrigin, FnKey};
@@ -9,6 +10,7 @@ use super::project::{FileFacts, FileOrigin, FnKey};
 const RULE: &str = "blocking-in-async";
 const PROBE_RULE: &str = "blocking-fs-probe";
 const TRANSITIVE_RULE: &str = "blocking-transitive";
+const UNANALYZABLE_RULE: &str = "unanalyzable-macro";
 /// No async API shares these names, so the receiver type does not matter.
 const ALWAYS_BLOCKING: [&str; 7] = [
     "block_on",
@@ -54,7 +56,7 @@ const FS_PROBES: [&str; 10] = [
     "canonicalize",
 ];
 /// `(constructor the chain starts from, blocking methods on the value it builds)`.
-const CHAIN_BLOCKERS: [(&[&str], &[&str]); 7] = [
+const CHAIN_BLOCKERS: [(&[&str], &[&str]); 9] = [
     (
         &["std", "process", "Command", "new"],
         &["output", "status", "wait", "wait_with_output"],
@@ -71,6 +73,8 @@ const CHAIN_BLOCKERS: [(&[&str], &[&str]); 7] = [
         &["recv_from", "send_to", "recv", "send"],
     ),
     (&["std", "sync", "Barrier", "new"], &["wait"]),
+    (&["std", "fs", "OpenOptions", "new"], &["open"]),
+    (&["std", "fs", "File", "options"], &["open"]),
 ];
 
 pub struct Site {
@@ -79,10 +83,19 @@ pub struct Site {
     pub what: String,
 }
 
-/// A call into a function of this crate, resolved later against the crate's call graph.
+impl Site {
+    /// Probes and unanalyzable macros are reported where they are, but do not make a function a
+    /// blocker for its callers: a probe's receiver may be a value that was already awaited.
+    pub fn blocks(&self) -> bool {
+        self.rule == RULE
+    }
+}
+
+/// A call into a function of this crate, resolved later against the crate's call graph. Several
+/// keys when the callee's module is unknown (a glob import), of which at most one exists.
 pub struct Call {
     pub offset: usize,
-    pub key: FnKey,
+    pub keys: Vec<FnKey>,
     pub shown: String,
 }
 
@@ -94,7 +107,7 @@ pub struct Found {
 
 enum Finding {
     Site(&'static str, String),
-    Call(FnKey, String),
+    Call(Vec<FnKey>, String),
 }
 
 struct Walk<'w> {
@@ -114,24 +127,30 @@ pub fn check(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses, file: &FileFacts<'
     let mut found = Found::default();
     async_bodies(root, None, &walk, &mut found);
     for site in found.sites {
-        let msg = if site.rule == PROBE_RULE {
-            format!(
-                "`{}` hits the filesystem inside async code; use tokio::fs or spawn_blocking",
+        let msg = match site.rule {
+            PROBE_RULE => format!(
+                "`{}` hits the filesystem inside async code and stalls the runtime worker; use `tokio::fs` or move it into `spawn_blocking`",
                 site.what
-            )
-        } else {
-            format!("blocking `{}` inside async code", site.what)
+            ),
+            UNANALYZABLE_RULE => format!(
+                "`{}` has arms this linter cannot read, so blocking calls inside go unchecked; write the arms as `pattern = future => handler`",
+                site.what
+            ),
+            _ => format!(
+                "blocking `{}` inside async code stalls the runtime worker; use the async equivalent (`tokio::fs`, `tokio::time::sleep`, `tokio::process`) or move it into `spawn_blocking`/`std::thread`",
+                site.what
+            ),
         };
         cx.at(site.offset, site.rule, msg);
     }
     let Some(facts) = file.facts else { return };
     for call in found.calls {
-        if let Some(chain) = facts.blocking_chain(&call.key) {
+        if let Some(chain) = call.keys.iter().find_map(|key| facts.blocking_chain(key)) {
             cx.at(
                 call.offset,
                 TRANSITIVE_RULE,
                 format!(
-                    "`{}` blocks: {chain}; move the call into spawn_blocking or make the callee async",
+                    "`{}` blocks: {chain}; that stalls the runtime worker, so break the chain at the first link by making that callee async or calling it through `spawn_blocking`",
                     call.shown
                 ),
             );
@@ -210,7 +229,11 @@ fn visit_body(body: &SyntaxNode, walk: &Walk<'_>, out: &mut Found) {
         let offset = (walk.map)(at);
         match finding {
             Finding::Site(rule, what) => out.sites.push(Site { offset, rule, what }),
-            Finding::Call(key, shown) => out.calls.push(Call { offset, key, shown }),
+            Finding::Call(keys, shown) => out.calls.push(Call {
+                offset,
+                keys,
+                shown,
+            }),
         }
     }
 }
@@ -240,7 +263,7 @@ fn visit_macro(mac: &ast::MacroCall, walk: &Walk<'_>, out: &mut Found) {
         Body::Opaque => {}
         Body::Unanalyzable(name) => out.sites.push(Site {
             offset: (walk.map)(mac.syntax().text_range().start().into()),
-            rule: RULE,
+            rule: UNANALYZABLE_RULE,
             what: format!("{name}!"),
         }),
     }
@@ -284,8 +307,8 @@ fn classify(node: &SyntaxNode, walk: &Walk<'_>) -> Option<(Finding, usize)> {
         {
             return Some((Finding::Site(RULE, full.join("::")), at));
         }
-        let key = walk.origin.call_key(&path, walk.uses, walk.anchor)?;
-        return Some((Finding::Call(key, path.syntax().text().to_string()), at));
+        let keys = walk.origin.call_keys(&path, walk.uses, walk.anchor);
+        return Some((Finding::Call(keys, path.syntax().text().to_string()), at));
     }
     let call = ast::MethodCallExpr::cast(node.clone())?;
     let name_ref = call.name_ref()?;
@@ -294,22 +317,24 @@ fn classify(node: &SyntaxNode, walk: &Walk<'_>) -> Option<(Finding, usize)> {
     if method_blocks(&call, &name, walk) {
         return Some((Finding::Site(RULE, format!(".{name}()")), name_at));
     }
-    if FS_PROBES.contains(&name.as_str()) && !awaited(call.syntax()) {
+    if FS_PROBES.contains(&name.as_str()) && !awaited(call.syntax()) && !receiver_awaited(&call) {
         return Some((Finding::Site(PROBE_RULE, format!(".{name}()")), name_at));
     }
     let ast::Expr::PathExpr(receiver) = call.receiver()? else {
         return None;
     };
     let on_self = receiver.path()?.as_single_name_ref()?.text() == "self";
-    let key = walk.origin.method_key(&name);
-    on_self.then(|| (Finding::Call(key, format!("self.{name}()")), name_at))
+    let key = FileOrigin::method_key(walk.anchor.unwrap_or_else(|| call.syntax()), &name)?;
+    on_self.then(|| (Finding::Call(vec![key], format!("self.{name}()")), name_at))
 }
 
 fn method_blocks(call: &ast::MethodCallExpr, name: &str, walk: &Walk<'_>) -> bool {
     if ALWAYS_BLOCKING.contains(&name) || (name == "recv" && feeds_result(call)) {
         return true;
     }
-    let Some(root) = chain_root(call)
+    let Some(root) = call
+        .receiver()
+        .and_then(|receiver| flow::chain_of(receiver.syntax()).root)
         .and_then(|root| root.expr())
         .and_then(|callee| walk.uses.resolve_expr_at(&callee, walk.anchor))
     else {
@@ -325,6 +350,7 @@ fn blocking_path(full: &[String]) -> bool {
     match segs.as_slice() {
         [.., "block_on"]
         | ["std", "io", "read_to_string"]
+        | ["std", "thread", "scope"]
         | ["std", "thread", "JoinHandle", "join"]
         | ["std", "sync", "Barrier", "wait"]
         | ["std", "net", "TcpListener", "accept" | "incoming"]
@@ -334,6 +360,11 @@ fn blocking_path(full: &[String]) -> bool {
             "UdpSocket",
             "recv_from" | "send_to" | "recv" | "send",
         ] => true,
+        [first, middle @ .., _]
+            if !matches!(*first, "crate" | "self" | "super") && middle.contains(&"blocking") =>
+        {
+            true
+        }
         ["std", "fs", name] => name.starts_with(|ch: char| ch.is_ascii_lowercase()),
         ["std", "fs", "File", name] => {
             matches!(*name, "open" | "create" | "create_new" | "open_buffered")
@@ -359,21 +390,21 @@ fn awaited(call: &SyntaxNode) -> bool {
         .is_some_and(|parent| parent.kind() == SyntaxKind::AWAIT_EXPR)
 }
 
-fn chain_root(call: &ast::MethodCallExpr) -> Option<ast::CallExpr> {
-    let mut node = call.receiver()?.syntax().clone();
-    loop {
-        if let Some(root) = ast::CallExpr::cast(node.clone()) {
-            return Some(root);
-        }
-        let wraps = matches!(
-            node.kind(),
-            SyntaxKind::METHOD_CALL_EXPR
-                | SyntaxKind::TRY_EXPR
-                | SyntaxKind::AWAIT_EXPR
-                | SyntaxKind::PAREN_EXPR
-        );
-        node = wraps.then(|| node.first_child()).flatten()?;
-    }
+/// A probe on a value that came out of an `.await` (a tokio `Metadata`, `FileType`) reads
+/// memory, not the filesystem: either the chain itself awaited, or the probe runs in a closure
+/// handed to a method of an awaited chain.
+fn receiver_awaited(call: &ast::MethodCallExpr) -> bool {
+    let chain_awaits = |receiver: Option<ast::Expr>| {
+        receiver.is_some_and(|receiver| flow::chain_of(receiver.syntax()).awaited)
+    };
+    chain_awaits(call.receiver())
+        || call
+            .syntax()
+            .ancestors()
+            .filter(|node| node.kind() == SyntaxKind::CLOSURE_EXPR)
+            .filter_map(|closure| closure.parent()?.parent())
+            .filter_map(ast::MethodCallExpr::cast)
+            .any(|owner| chain_awaits(owner.receiver()))
 }
 
 fn feeds_result(call: &ast::MethodCallExpr) -> bool {

@@ -61,6 +61,29 @@ mod tests {
     }
 }
 
+#[tokio::test]
+async fn async_test() {
+    let answer = 42;
+}
+
+#[test]
+#[ignore]
+fn ignored_test() {
+    let answer = 42;
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    fn answer() {
+        let answer = 42;
+    }
+}
+
+#[cfg(not(test))]
+fn production() {
+    let answer = 42; //~ magic-number
+}
+
 //@ file: xtask/src/rules.rs
 fn thresholds() {
     let limit = 80;

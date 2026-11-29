@@ -7,13 +7,9 @@ use std::path::Path;
 use ra_ap_syntax::ast::{self, AstNode as _, HasName as _};
 use ra_ap_syntax::{SyntaxKind, SyntaxNode};
 
-use super::blocking;
+use super::blocking::{self, Site};
 use super::paths::{Uses, segments};
-
-/// The view-model type the UI reads; everything reachable from it must be free of interior
-/// mutability, since the UI's read-only access is what keeps it from writing.
-pub const DATA_ROOT: &str = "Data";
-pub const DATA_FILES: [&str; 2] = ["src/state.rs", "src/model.rs"];
+use super::project_rules::{DATA_FILES, DATA_ROOT, STATE_FILE};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SourceFileRef<'a> {
@@ -29,19 +25,49 @@ pub struct Project {
     crates: BTreeMap<String, CrateFacts>,
 }
 
-/// A crate function as calls name it: a module path, or a method of an `impl` in a file.
+/// A crate function as calls name it: a module path, or `Type::name` for anything defined in
+/// an `impl` or `trait`, however many files or modules that `impl` is split over.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FnKey {
     Path(String),
-    Method { file: String, name: String },
+    Assoc { ty: String, name: String },
 }
 
 impl FnKey {
     fn shown(&self) -> String {
         match self {
             Self::Path(path) => path.trim_start_matches("crate::").to_owned(),
-            Self::Method { name, .. } => format!("self.{name}()"),
+            Self::Assoc { ty, name } => format!("{ty}::{name}"),
         }
+    }
+}
+
+/// Name of the type whose `impl` (or the `trait`) the node sits in.
+fn enclosing_type(at: &SyntaxNode) -> Option<String> {
+    let owner = at
+        .ancestors()
+        .find(|node| matches!(node.kind(), SyntaxKind::IMPL | SyntaxKind::TRAIT))?;
+    if let Some(item) = ast::Impl::cast(owner.clone()) {
+        let ast::Type::PathType(ty) = item.self_ty()? else {
+            return None;
+        };
+        return Some(ty.path()?.segment()?.name_ref()?.text().to_owned());
+    }
+    Some(ast::Trait::cast(owner)?.name()?.text().to_owned())
+}
+
+/// `segs` as absolute `crate::…` segments, given the module the path is written in.
+fn absolute(segs: &[String], module: &[String]) -> Vec<String> {
+    let rest = |skip: usize| segs.get(skip..).unwrap_or_default();
+    match segs.first().map(String::as_str) {
+        Some("crate") => segs.to_vec(),
+        Some("self") => [module, rest(1)].concat(),
+        Some("super") => {
+            let ups = segs.iter().take_while(|seg| *seg == "super").count();
+            let keep = module.len().saturating_sub(ups).max(1);
+            [module.get(..keep).unwrap_or_default(), rest(ups)].concat()
+        }
+        _ => [module, segs].concat(),
     }
 }
 
@@ -70,6 +96,15 @@ pub struct CrateFacts {
     pub bool_methods: BTreeMap<String, BTreeSet<(usize, usize)>>,
     /// Same, keyed by the last path segment of free and associated functions.
     pub bool_functions: BTreeMap<String, BTreeSet<(usize, usize)>>,
+    /// `(name, arity)` of every method / free or associated function of the crate, true when
+    /// some definition of that name and arity declares a `Result` in its return type.
+    pub method_returns: BTreeMap<(String, usize), bool>,
+    pub function_returns: BTreeMap<(String, usize), bool>,
+    /// How many functions of the crate share each name, so a name that is not unique is never
+    /// trusted to mean one function.
+    pub fn_names: BTreeMap<String, usize>,
+    /// Functions named as a value (passed, stored, returned) rather than called.
+    pub value_names: BTreeSet<String>,
     pub modules: BTreeSet<String>,
     pub types: BTreeSet<String>,
     functions: BTreeMap<FnKey, FnInfo>,
@@ -133,43 +168,68 @@ impl CrateFacts {
 #[derive(Debug, Clone)]
 pub struct FileOrigin {
     module: Vec<String>,
-    path: String,
 }
 
 impl FileOrigin {
     pub fn new(path: &str) -> Self {
         Self {
             module: module_of(path),
-            path: path.to_owned(),
         }
     }
 
-    pub fn call_key(
+    /// The module of `at`: this file's, plus the inline `mod`s around the node.
+    fn module_at(&self, at: &SyntaxNode) -> Vec<String> {
+        let mut inline: Vec<String> =
+            names_of(at.ancestors().filter_map(ast::Module::cast)).collect();
+        inline.reverse();
+        [&self.module[..], &inline[..]].concat()
+    }
+
+    /// Every function a call path may mean. More than one only when the name came from a glob
+    /// of this crate, whose contents are not known until the whole crate is read.
+    pub fn call_keys(
         &self,
         path: &ast::Path,
         uses: &Uses,
         anchor: Option<&SyntaxNode>,
-    ) -> Option<FnKey> {
-        let written = segments(path)?;
-        let resolved = uses.resolve_at(path, anchor)?;
-        let full = match (resolved.first()?.as_str(), written.first()?.as_str()) {
-            ("crate", _) => resolved,
-            (_, "self") => [&self.module[..], written.get(1..)?].concat(),
-            (_, "super") => {
-                let parent = self.module.get(..self.module.len().checked_sub(1)?)?;
-                [parent, written.get(1..)?].concat()
-            }
-            (_, "Self") => return Some(self.method_key(written.last()?)),
-            _ => [&self.module[..], &written[..]].concat(),
+    ) -> Vec<FnKey> {
+        let at = anchor.unwrap_or_else(|| path.syntax());
+        let Some(written) = segments(path) else {
+            return Vec::new();
         };
-        Some(FnKey::Path(full.join("::")))
+        if let [owner, name] = written.as_slice()
+            && owner == "Self"
+        {
+            return Self::method_key(at, name).into_iter().collect();
+        }
+        let Some(resolved) = uses.resolve_at(path, anchor) else {
+            return Vec::new();
+        };
+        if let [.., ty, name] = resolved.as_slice()
+            && ty.starts_with(char::is_uppercase)
+        {
+            let (ty, name) = (ty.clone(), name.clone());
+            return vec![FnKey::Assoc { ty, name }];
+        }
+        let path_key = |segs: Vec<String>| FnKey::Path(segs.join("::"));
+        let mut keys = vec![path_key(absolute(&resolved, &self.module_at(at)))];
+        if let [name] = written.as_slice()
+            && resolved == written
+        {
+            for (scope, glob) in uses.crate_globs_at(at) {
+                let base = absolute(&glob, &self.module_at(&scope));
+                keys.push(path_key([base, vec![name.clone()]].concat()));
+            }
+        }
+        keys
     }
 
-    pub fn method_key(&self, name: &str) -> FnKey {
-        FnKey::Method {
-            file: self.path.clone(),
+    /// `self.name()` or `Self::name()` written at `at`.
+    pub fn method_key(at: &SyntaxNode, name: &str) -> Option<FnKey> {
+        Some(FnKey::Assoc {
+            ty: enclosing_type(at)?,
             name: name.to_owned(),
-        }
+        })
     }
 }
 
@@ -192,7 +252,7 @@ impl Project {
             .map(super::parse)
             .collect();
         let mut project = Self {
-            state_structs: text_of("src/state.rs")
+            state_structs: text_of(STATE_FILE)
                 .map(|state| struct_names(&super::parse(state)))
                 .unwrap_or_default(),
             data_types: reachable_types(&data_roots),
@@ -298,28 +358,68 @@ fn collect_items(facts: &mut CrateFacts, file: &SourceFileRef<'_>) {
     facts
         .types
         .extend(names_of(root.descendants().filter_map(ast::Trait::cast)));
+    record_values(facts, &root);
     for function in root.descendants().filter_map(ast::Fn::cast) {
-        let Some(name) = function.name().map(|name| name.text().to_owned()) else {
-            continue;
-        };
-        let params = function.param_list();
-        let is_method = params
-            .as_ref()
-            .and_then(ast::ParamList::self_param)
-            .is_some();
-        let target = if is_method {
-            &mut facts.bool_methods
-        } else {
-            &mut facts.bool_functions
-        };
-        target
-            .entry(name.clone())
-            .or_default()
-            .extend(bool_positions(params.as_ref()));
+        record_signature(facts, &function);
         if function.async_token().is_none() {
             record_function(facts, file, &function, &origin, &uses);
         }
     }
+}
+
+/// Functions named without being called: passed on, stored, returned.
+fn record_values(facts: &mut CrateFacts, root: &SyntaxNode) {
+    for path in root.descendants().filter_map(ast::PathExpr::cast) {
+        let called = path
+            .syntax()
+            .parent()
+            .and_then(ast::CallExpr::cast)
+            .and_then(|call| call.expr())
+            .is_some_and(|callee| callee.syntax() == path.syntax());
+        let last = path.path().and_then(|full| full.segment()?.name_ref());
+        if let (false, Some(last)) = (called, last) {
+            facts.value_names.extend([last.text().to_owned()]);
+        }
+    }
+}
+
+/// What callers can see of a function: its name, arity, bool parameters and whether it returns
+/// a `Result`.
+fn record_signature(facts: &mut CrateFacts, function: &ast::Fn) {
+    let Some(fn_name) = function.name().map(|name| name.text().to_owned()) else {
+        return;
+    };
+    let params = function.param_list();
+    let is_method = params
+        .as_ref()
+        .and_then(ast::ParamList::self_param)
+        .is_some();
+    let target = if is_method {
+        &mut facts.bool_methods
+    } else {
+        &mut facts.bool_functions
+    };
+    target
+        .entry(fn_name.clone())
+        .or_default()
+        .extend(bool_positions(params.as_ref()));
+    let arity = params.as_ref().map_or(0, |list| list.params().count());
+    let returns_result = function
+        .ret_type()
+        .and_then(|returned| returned.ty())
+        .is_some_and(|ty| {
+            ty.syntax()
+                .descendants()
+                .filter_map(ast::NameRef::cast)
+                .any(|segment| segment.text() == "Result")
+        });
+    let returns = if is_method {
+        &mut facts.method_returns
+    } else {
+        &mut facts.function_returns
+    };
+    *returns.entry((fn_name.clone(), arity)).or_default() |= returns_result;
+    *facts.fn_names.entry(fn_name).or_default() += 1;
 }
 
 fn bool_positions(params: Option<&ast::ParamList>) -> Vec<(usize, usize)> {
@@ -335,19 +435,25 @@ fn bool_positions(params: Option<&ast::ParamList>) -> Vec<(usize, usize)> {
 }
 
 fn function_key(function: &ast::Fn, name: &str, origin: &FileOrigin) -> FnKey {
-    let in_impl = function
+    let owner = function
         .syntax()
         .ancestors()
-        .take_while(|node| node.kind() != SyntaxKind::MODULE)
-        .any(|node| matches!(node.kind(), SyntaxKind::IMPL | SyntaxKind::TRAIT));
-    if in_impl {
-        return origin.method_key(name);
+        .skip(1)
+        .find(|node| {
+            matches!(
+                node.kind(),
+                SyntaxKind::IMPL | SyntaxKind::TRAIT | SyntaxKind::FN | SyntaxKind::MODULE
+            )
+        })
+        .filter(|node| matches!(node.kind(), SyntaxKind::IMPL | SyntaxKind::TRAIT));
+    if let Some(ty) = owner.as_ref().and_then(enclosing_type) {
+        return FnKey::Assoc {
+            ty,
+            name: name.to_owned(),
+        };
     }
-    let mut inline_mods: Vec<String> =
-        names_of(function.syntax().ancestors().filter_map(ast::Module::cast)).collect();
-    inline_mods.reverse();
     FnKey::Path(
-        [&origin.module[..], &inline_mods[..], &[name.to_owned()]]
+        [&origin.module_at(function.syntax())[..], &[name.to_owned()]]
             .concat()
             .join("::"),
     )
@@ -364,14 +470,18 @@ fn record_function(
         return;
     };
     let found = blocking::sync_body(body.syntax(), uses, origin);
-    let direct = found.sites.into_iter().next().map(|site| BlockSite {
-        file: file.path.to_owned(),
-        line: file
-            .text
-            .get(..site.offset)
-            .map_or(1, |before| before.matches('\n').count() + 1),
-        what: site.what,
-    });
+    let direct = found
+        .sites
+        .into_iter()
+        .find(Site::blocks)
+        .map(|site| BlockSite {
+            file: file.path.to_owned(),
+            line: file
+                .text
+                .get(..site.offset)
+                .map_or(1, |before| before.matches('\n').count() + 1),
+            what: site.what,
+        });
     let func = facts
         .functions
         .entry(function_key(function, name.text(), origin))
@@ -380,7 +490,7 @@ fn record_function(
         func.direct = direct;
     }
     func.calls
-        .extend(found.calls.into_iter().map(|call| call.key));
+        .extend(found.calls.into_iter().flat_map(|call| call.keys));
 }
 
 #[cfg(test)]

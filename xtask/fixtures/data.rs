@@ -34,3 +34,8 @@ pub enum Kind {
     Song(RefCell<String>), //~ data-interior-mutability
     Video,
 }
+
+//@ file: src/app.rs
+pub struct Worker {
+    pub jobs: std::sync::Mutex<Vec<u8>>,
+}

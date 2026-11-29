@@ -6,7 +6,7 @@ use ra_ap_syntax::ast::{self, AstNode as _, HasName as _};
 
 use super::Cx;
 use super::paths::Uses;
-use super::project::DATA_ROOT;
+use super::project_rules::DATA_ROOT;
 
 const VIEW_ROOT: &str = "ViewState";
 /// List selection, scroll offsets and decoded images: what a renderer may change.
@@ -28,7 +28,7 @@ pub fn ui_mut_data(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses) {
             cx.at(
                 ty.syntax().text_range().start().into(),
                 "ui-mut-data",
-                format!("the ui may only take `&{DATA_ROOT}`; anything else lets it write the view model"),
+                format!("the ui may only take `&{DATA_ROOT}`, since anything else lets it write the view model that only app may write; take `&{DATA_ROOT}`"),
             );
         }
     }
@@ -45,7 +45,7 @@ pub fn view_state_fields(cx: &mut Cx<'_>, root: &SyntaxNode) {
         cx.diag(
             1,
             RULE,
-            format!("`{VIEW_ROOT}` is not defined here, so nothing is checked; update VIEW_ROOT"),
+            format!("`{VIEW_ROOT}` is not defined here, so nothing is checked and the rule is silently off; update VIEW_ROOT"),
         );
         return;
     };
@@ -61,7 +61,7 @@ pub fn view_state_fields(cx: &mut Cx<'_>, root: &SyntaxNode) {
                 ty.syntax().text_range().start().into(),
                 RULE,
                 format!(
-                    "`{written}` is not view state; `{VIEW_ROOT}` holds only {}, so the ui cannot write data through it",
+                    "`{written}` is not view state, and the ui may mutate `{VIEW_ROOT}`; keep data in the app-owned `Data` and only {} here",
                     VIEW_FIELD_TYPES.join(", ")
                 ),
             );

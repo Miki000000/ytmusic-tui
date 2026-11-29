@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::{Project, RULES, SourceFileRef, lint_source};
+use super::{Project, SourceFileRef, lint_source};
 
 type Expected = BTreeSet<(usize, String)>;
 
@@ -120,6 +120,10 @@ fn every_fixture_matches_its_expectations() {
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }
 
+fn every_rule() -> impl Iterator<Item = &'static str> {
+    super::rule_names()
+}
+
 #[test]
 fn every_rule_has_a_failing_case() {
     let expected: BTreeSet<String> = fixtures()
@@ -127,14 +131,36 @@ fn every_rule_has_a_failing_case() {
         .flat_map(|(_, fixture)| &fixture.sections)
         .flat_map(|section| section.expected.iter().map(|(_, rule)| rule.clone()))
         .collect();
-    let uncovered: Vec<&str> = RULES
-        .iter()
-        .copied()
-        .chain(["lint-allow"])
+    let uncovered: Vec<&str> = every_rule()
         .filter(|rule| !expected.contains(*rule))
         .collect();
     assert!(
         uncovered.is_empty(),
         "rules without a fixture: {uncovered:?}"
+    );
+}
+
+/// A rule that only ever fires in fixtures could be a rule that fires on everything, so each
+/// needs a non-blank file, compared against that rule, where it stays quiet.
+#[test]
+fn every_rule_has_a_clean_case() {
+    let all = fixtures();
+    let unproven: Vec<&str> = every_rule()
+        .filter(|rule| {
+            !all.iter()
+                .filter(|(_, fixture)| fixture.rules.iter().any(|compared| compared == rule))
+                .flat_map(|(_, fixture)| &fixture.sections)
+                .any(|section| {
+                    !section.text.trim().is_empty()
+                        && !section
+                            .expected
+                            .iter()
+                            .any(|(_, expected)| expected == rule)
+                })
+        })
+        .collect();
+    assert!(
+        unproven.is_empty(),
+        "rules without a clean fixture file: {unproven:?}"
     );
 }

@@ -23,11 +23,14 @@ pub struct Uses {
     /// `None` for a name imported twice in one scope, since picking either could misreport.
     scopes: HashMap<SyntaxNode, Scope>,
     pub leaves: Vec<(TextSize, Vec<String>)>,
+    /// `use crate::x::*` / `super::*` / `self::*` of this crate, with the scope they sit in.
+    globs: Vec<(SyntaxNode, Vec<String>)>,
 }
 
 impl Uses {
     pub fn new(root: &SyntaxNode) -> Self {
         let mut leaves = Vec::new();
+        let mut globs = Vec::new();
         let mut by_scope: BTreeMap<usize, (SyntaxNode, Vec<NamedImport>)> = BTreeMap::new();
         for item in root.descendants().filter_map(ast::Use::cast) {
             let (Some(tree), Some(scope)) = (item.use_tree(), item.syntax().parent()) else {
@@ -36,7 +39,18 @@ impl Uses {
             let entry = by_scope
                 .entry(scope.text_range().start().into())
                 .or_insert_with(|| (scope, Vec::new()));
+            let before = leaves.len();
             collect(&tree, &[], &mut leaves, &mut entry.1);
+            for (_, full) in leaves.iter().skip(before) {
+                if let Some((star, module)) = full.split_last()
+                    && star == "*"
+                    && module
+                        .first()
+                        .is_some_and(|head| matches!(head.as_str(), "crate" | "self" | "super"))
+                {
+                    globs.push((entry.0.clone(), module.to_vec()));
+                }
+            }
         }
         let scopes = by_scope
             .into_values()
@@ -45,7 +59,11 @@ impl Uses {
                 (scope, dedupe(&pairs))
             })
             .collect();
-        Self { scopes, leaves }
+        Self {
+            scopes,
+            leaves,
+            globs,
+        }
     }
 
     /// `anchor` is a node of the linted file where `path` is written; macro expansions pass
@@ -82,6 +100,24 @@ impl Uses {
             return None;
         };
         self.resolve_at(&path_expr.path()?, anchor)
+    }
+
+    /// Crate-local globs visible at `at`, innermost scope first; like named imports, a glob of
+    /// an outer scope is not visible inside an inline `mod`.
+    pub fn crate_globs_at(&self, at: &SyntaxNode) -> Vec<(SyntaxNode, Vec<String>)> {
+        let mut found = Vec::new();
+        for scope in at.ancestors() {
+            found.extend(
+                self.globs
+                    .iter()
+                    .filter(|(owner, _)| *owner == scope)
+                    .cloned(),
+            );
+            if scope.kind() == SyntaxKind::MODULE {
+                break;
+            }
+        }
+        found
     }
 
     /// Glob imports whose names may shadow blocking std functions.
