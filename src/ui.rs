@@ -1,5 +1,3 @@
-//! Rendering.
-
 mod account;
 mod lists;
 mod player;
@@ -255,11 +253,11 @@ fn help(frame: &mut Frame<'_>, area: Rect) {
     let inner = block.inner(rect).inner(Margin::new(2, 0));
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
-    let cols = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)])
+    let [lcol, rcol] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)])
         .spacing(2)
-        .split(inner);
-    frame.render_widget(Paragraph::new(left), cols[0]);
-    frame.render_widget(Paragraph::new(right), cols[1]);
+        .areas(inner);
+    frame.render_widget(Paragraph::new(left), lcol);
+    frame.render_widget(Paragraph::new(right), rcol);
 }
 
 fn pane<'a>(title: &str, sub: &str, active: bool) -> Block<'a> {

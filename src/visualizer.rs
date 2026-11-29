@@ -1,5 +1,3 @@
-//! Audio capture + FFT spectrum for the visualizer.
-
 use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -47,15 +45,17 @@ struct Ring {
 }
 
 impl Ring {
-    const fn push(&mut self, sample: f32) {
-        self.buf[self.pos] = sample;
+    fn push(&mut self, sample: f32) {
+        if let Some(slot) = self.buf.get_mut(self.pos) {
+            *slot = sample;
+        }
         self.pos = (self.pos + 1) % RING_SIZE;
     }
 
     fn latest(&self, out: &mut [f32; FFT_SIZE]) {
-        let start = (self.pos + RING_SIZE - FFT_SIZE) % RING_SIZE;
-        for (i, o) in out.iter_mut().enumerate() {
-            *o = self.buf[(start + i) % RING_SIZE];
+        let (newer, older) = self.buf.split_at(self.pos);
+        for (o, &s) in out.iter_mut().zip(older.iter().chain(newer).skip(FFT_SIZE)) {
+            *o = s;
         }
     }
 }
@@ -92,7 +92,7 @@ fn capture(shared: &Arc<Shared>) {
     };
     shared.live.store(true, Ordering::Relaxed);
     let mut bytes = [0_u8; FRAGSIZE_BYTES as usize];
-    // The owning Visualizer holds the only other Arc; once dropped, stop.
+    // The owning Visualizer holds the only other Arc, so a count of 1 means it was dropped.
     while Arc::strong_count(shared) > 1 && stream.read(&mut bytes).is_ok() {
         let mut ring = shared.ring.lock().unwrap_or_else(PoisonError::into_inner);
         for &[a, b, c, d, e, g, h, i] in bytes.as_chunks::<8>().0 {
@@ -151,7 +151,6 @@ impl Analyzer {
         }));
     }
 
-    /// Writes 0..=1 targets for the samples currently in `self.samples`.
     fn analyze(&mut self, out: &mut [f32], dt: f32) {
         if self.bands.len() != out.len() {
             self.layout(out.len());
@@ -167,10 +166,10 @@ impl Analyzer {
         self.fft
             .process_with_scratch(&mut self.buf, &mut self.scratch);
 
-        // A full-scale sine under a Hann window peaks at FFT_SIZE / 4.
+        // A full-scale sine under a Hann window peaks at FFT_SIZE / 4, so scale by its inverse.
         let norm = 4.0 / f(FFT_SIZE);
         let last = FFT_SIZE / 2 - 1;
-        let mag = |i: usize| self.buf[i.min(last)].norm() * norm;
+        let mag = |i: usize| self.buf.get(i.min(last)).map_or(0.0, |c| c.norm() * norm);
         let mut frame_peak = f32::MIN;
         for (o, b) in out.iter_mut().zip(&self.bands) {
             let m = if b.hi - b.lo < 1.0 {
@@ -237,7 +236,7 @@ impl Visualizer {
             live: AtomicBool::new(false),
         });
         let worker = Arc::clone(&shared);
-        // Spawn failure just leaves the synthetic fallback in place.
+        // Spawn failure is ignored because the synthetic fallback covers it.
         let _spawned = thread::Builder::new()
             .name("viz-capture".into())
             .spawn(move || capture(&worker));
@@ -331,7 +330,10 @@ mod tests {
             peak.abs_diff(expected) <= 1,
             "peak {peak}, expected {expected}"
         );
-        assert!(out[peak] > 0.99);
+        assert!(
+            out.get(peak).is_some_and(|&v| v > 0.99),
+            "peak band {peak} too weak"
+        );
     }
 
     #[test]

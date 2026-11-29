@@ -10,7 +10,6 @@ const FIREFOX_FAMILY: [(&str, &str); 5] = [
     ("Waterfox", ".waterfox"),
 ];
 
-/// Config dir under `~/.config`, yt-dlp browser name.
 const CHROMIUM_FAMILY: [(&str, &str, &str); 6] = [
     ("Chrome", "google-chrome", "chrome"),
     ("Chromium", "chromium", "chromium"),
@@ -55,7 +54,6 @@ fn read_ini(path: &Path) -> Vec<Section> {
         .unwrap_or_default()
 }
 
-/// Profiles that hold cookies, default one first.
 fn firefox_profiles(root: &Path) -> Vec<(String, PathBuf)> {
     let mut sections = read_ini(&root.join("profiles.ini"));
     sections.extend(read_ini(&root.join("installs.ini")));
@@ -117,7 +115,6 @@ pub fn detect() -> Vec<CookieSource> {
     sources
 }
 
-/// Maps a browser name such as `zen` to its detected yt-dlp argument; anything else is passed through.
 pub fn resolve(name: &str) -> String {
     detect()
         .into_iter()
@@ -139,8 +136,16 @@ mod tests {
     fn parses_profile_sections() {
         let ini = "[Profile0]\nName=Default Profile\nIsRelative=1\nPath=abc.Default\nDefault=1\n\n[General]\nVersion=2\n";
         let s = parse_ini(ini);
-        assert_eq!(s.len(), 2);
-        assert_eq!(s[0].get("Path"), Some("abc.Default"));
-        assert_eq!(s[1].name, "General");
+        assert_eq!(s.len(), 2, "two sections expected");
+        assert_eq!(
+            s.first().and_then(|p| p.get("Path")),
+            Some("abc.Default"),
+            "first profile path"
+        );
+        assert_eq!(
+            s.get(1).map(|p| p.name.as_str()),
+            Some("General"),
+            "second section name"
+        );
     }
 }

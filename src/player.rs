@@ -48,7 +48,7 @@ impl Player {
             .spawn()?;
         let (commands, command_rx) = unbounded_channel();
         let (events, event_rx) = unbounded_channel();
-        tokio::spawn(run(socket.clone(), command_rx, events));
+        drop(tokio::spawn(run(socket.clone(), command_rx, events)));
         Ok((
             Self {
                 _child: child,
@@ -60,12 +60,9 @@ impl Player {
     }
 
     fn send(&self, args: &Value) {
-        self.commands
-            .send(json!({ "command": args }).to_string())
-            .ok();
+        drop(self.commands.send(json!({ "command": args }).to_string()));
     }
 
-    /// A direct `stream` URL skips mpv's slow per-track yt-dlp resolve.
     pub fn load(&self, id: &str, stream: Option<&str>) {
         self.send(&json!(["set_property", "pause", false]));
         let url = stream.map_or_else(
@@ -94,7 +91,7 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        std::fs::remove_file(&self.socket).ok();
+        drop(std::fs::remove_file(&self.socket));
     }
 }
 
@@ -114,9 +111,7 @@ async fn run(
     events: UnboundedSender<PlayerEvent>,
 ) {
     let Some(stream) = connect(&socket).await else {
-        events
-            .send(PlayerEvent::Failed("could not connect to mpv".into()))
-            .ok();
+        drop(events.send(PlayerEvent::Failed("could not connect to mpv".into())));
         return;
     };
     let (read, mut write) = stream.into_split();
@@ -141,14 +136,14 @@ async fn run(
             line = lines.next_line() => match line {
                 Ok(Some(line)) => {
                     if let Some(event) = parse(&line) {
-                        events.send(event).ok();
+                        drop(events.send(event));
                     }
                 }
                 _ => break,
             },
         }
     }
-    events.send(PlayerEvent::Died).ok();
+    drop(events.send(PlayerEvent::Died));
 }
 
 fn secs(v: &Value) -> Option<Duration> {

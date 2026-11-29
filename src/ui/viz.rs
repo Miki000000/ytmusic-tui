@@ -1,5 +1,3 @@
-//! Mirrored gradient spectrum with a flowing braille wave on the axis.
-
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -89,11 +87,13 @@ fn paint(cell: &mut ratatui::buffer::Cell, fill: u16, reflected: bool, color: Rg
     };
     if reflected && fill < 8 {
         let inverse = BLOCKS.get(7 - idx - 1).copied().unwrap_or(" ");
-        cell.set_symbol(inverse)
-            .set_style(Style::new().fg(theme::color(BASE)).bg(theme::color(color)));
+        let cell = cell.set_symbol(inverse);
+        cell.fg = theme::color(BASE);
+        cell.bg = theme::color(color);
     } else {
-        cell.set_symbol(BLOCKS.get(idx).copied().unwrap_or(" "))
-            .set_style(theme::fg(color).bg(theme::color(BASE)));
+        let cell = cell.set_symbol(BLOCKS.get(idx).copied().unwrap_or(" "));
+        cell.fg = theme::color(color);
+        cell.bg = theme::color(BASE);
     }
 }
 

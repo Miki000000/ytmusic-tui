@@ -21,17 +21,31 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
 fn run_lint() -> std::io::Result<ExitCode> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
-    for dir in ["src", "xtask/src"] {
-        rust_files(&root.join(dir), &mut files)?;
+    for entry in [
+        "src",
+        "xtask/src",
+        "tests",
+        "benches",
+        "examples",
+        "build.rs",
+    ] {
+        let path = root.join(entry);
+        if path.is_dir() {
+            rust_files(&path, &mut files)?;
+        } else if path.is_file() {
+            files.push(path);
+        }
     }
     files.sort();
+    let read = |p: &str| std::fs::read_to_string(root.join(p));
+    let project = lint::Project::new(&read("src/state.rs")?, &[&read("src/model.rs")?]);
     let mut out = std::io::stdout().lock();
     let mut violations = 0;
     for file in &files {
         let text = std::fs::read_to_string(file)?;
-        let shown = file.strip_prefix(&root).unwrap_or(file).display();
-        for d in lint::lint_source(file, &text) {
-            writeln!(out, "{shown}:{}: [{}] {}", d.line, d.rule, d.msg)?;
+        let rel = file.strip_prefix(&root).unwrap_or(file);
+        for d in lint::lint_source(rel, &text, &project) {
+            writeln!(out, "{}:{}: [{}] {}", rel.display(), d.line, d.rule, d.msg)?;
             violations += 1;
         }
     }

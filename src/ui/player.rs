@@ -1,5 +1,3 @@
-//! Now Playing card and the footer player bar.
-
 use std::time::Duration;
 
 use ratatui::Frame;
@@ -49,7 +47,7 @@ fn placeholder(frame: &mut Frame<'_>, area: Rect, tick: u64) {
             let t = if u > 1000 { 2000 - u } else { u };
             let c = theme::gradient(&ACCENT, u16::try_from(t).unwrap_or(0));
             if let Some(cell) = buf.cell_mut((area.x + dx, area.y + dy)) {
-                cell.set_bg(theme::color(theme::mix(c, BASE, 720)));
+                cell.bg = theme::color(theme::mix(c, BASE, 720));
             }
         }
     }

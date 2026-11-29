@@ -71,20 +71,20 @@ fn store(text: &str) -> Result<()> {
 
 pub fn forget() {
     if let Some(path) = stored_path() {
-        std::fs::remove_file(path).ok();
+        drop(std::fs::remove_file(path));
     }
 }
 
 fn take_extracted(path: &Path) -> Result<String> {
     let text = std::fs::read_to_string(path)?;
-    std::fs::remove_file(path).ok();
+    drop(std::fs::remove_file(path));
     Ok(text)
 }
 
 /// `browser` is passed to yt-dlp as is, so `firefox:/path/to/profile` selects a profile.
 pub async fn extract(browser: &str) -> Result<String> {
     let tmp = runtime_dir().join(format!("ytmusic-tui-{}-extract.txt", std::process::id()));
-    // yt-dlp refuses a cookie file that is empty or lacks the header
+    // Seed the header because yt-dlp refuses a cookie file that is empty or lacks it.
     write_private(&tmp, NETSCAPE_HEADER)?;
     let output = Command::new("yt-dlp")
         .args(["--cookies-from-browser", browser, "--cookies"])
@@ -102,7 +102,7 @@ pub async fn extract(browser: &str) -> Result<String> {
     if has_sapisid(&text) {
         return Ok(youtube_only(&text));
     }
-    // yt-dlp exits non-zero on the bare homepage URL even when the dump worked
+    // The exit status is not checked because yt-dlp exits non-zero on the bare homepage URL even when the dump worked.
     let stderr = String::from_utf8_lossy(&output.stderr);
     let reason = stderr
         .lines()

@@ -1,18 +1,30 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use ra_ap_syntax::{
     Edition, NodeOrToken, SourceFile, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, WalkEvent,
 };
 
-pub const RULES: [&str; 7] = [
+mod blocking;
+mod macros;
+mod paths;
+mod policy;
+mod ui_state;
+
+pub use policy::Project;
+
+pub const RULES: [&str; 11] = [
+    "comment-without-why",
     "redundant-doc",
     "redundant-comment",
     "commented-out-code",
     "todo-marker",
     "blocking-in-async",
     "forbidden-error-types",
-    "no-mod-rs",
+    "credential-file-mode",
+    "playback-cookies",
+    "state-boundary",
+    "ui-state-write",
 ];
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -27,7 +39,6 @@ const STOPWORDS: &[&str] = &[
     "sets", "is", "are", "new", "create", "creates", "and", "or", "in", "on", "with", "by", "from",
     "as", "it", "its", "be", "one",
 ];
-// Words that describe the kind of item rather than carry information.
 const GENERIC: &[&str] = &[
     "mode", "kind", "type", "state", "info", "data", "value", "struct", "enum", "field", "variant",
     "function", "method", "trait", "module", "item", "default", "instance", "helper",
@@ -43,33 +54,33 @@ const OPERATOR_WORDS: [(&str, &str); 7] = [
     ("!", " not "),
 ];
 
-pub fn lint_source(path: &Path, text: &str) -> Vec<Diag> {
+/// Pinned rather than `Edition::CURRENT` so a `ra_ap_syntax` bump cannot change results.
+pub fn parse(text: &str) -> SyntaxNode {
+    SourceFile::parse(text, Edition::Edition2024).syntax_node()
+}
+
+pub fn lint_source(path: &Path, text: &str, project: &Project) -> Vec<Diag> {
     let mut cx = Cx::new(text);
-    if path.file_name().is_some_and(|n| n == "mod.rs") {
-        cx.diag(
-            1,
-            "no-mod-rs",
-            "use `foo.rs` + `foo/bar.rs`, never `mod.rs`".into(),
-        );
-    }
-    let root = SourceFile::parse(text, Edition::CURRENT).syntax_node();
+    let root = parse(text);
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
     comments(&mut cx, &root, stem);
-    code(&mut cx, &root);
+    let uses = paths::Uses::new(&root);
+    blocking::check(&mut cx, &root, &uses);
+    policy::check(&mut cx, path, &root, &uses, project);
     cx.finish()
 }
 
 type DocKey = (usize, bool);
 type DocBlock = (SyntaxNode, Vec<(usize, String)>);
 
-struct Cx<'a> {
+pub struct Cx<'a> {
     text: &'a str,
     line_starts: Vec<usize>,
     diags: Vec<Diag>,
-    allows: HashSet<(usize, &'static str)>,
+    allows: BTreeSet<(usize, &'static str)>,
 }
 
 impl<'a> Cx<'a> {
@@ -81,7 +92,7 @@ impl<'a> Cx<'a> {
             text,
             line_starts,
             diags: Vec::new(),
-            allows: HashSet::new(),
+            allows: BTreeSet::new(),
         }
     }
 
@@ -107,21 +118,17 @@ impl<'a> Cx<'a> {
         self.diags.push(Diag { line, rule, msg });
     }
 
-    fn at(&mut self, offset: usize, rule: &'static str, msg: String) {
+    pub fn at(&mut self, offset: usize, rule: &'static str, msg: String) {
         let line = self.line_of(offset);
         self.diag(line, rule, msg);
     }
 
-    /// Records a `lint-allow` escape: it suppresses its rule on its own line and the next.
     fn allow(&mut self, line: usize, comment: &str) {
         let spec = comment.split_once("lint-allow(").map_or("", |(_, s)| s);
         let rule = spec.split(')').next().unwrap_or_default();
         let reason = spec.split_once("):").map_or("", |(_, r)| r.trim());
         match RULES.iter().find(|r| **r == rule) {
-            Some(r) if !reason.is_empty() => {
-                self.allows.insert((line, *r));
-                self.allows.insert((line + 1, *r));
-            }
+            Some(r) if !reason.is_empty() => self.allows.extend([(line, *r)]),
             _ => self.diag(
                 line,
                 "lint-allow",
@@ -132,7 +139,20 @@ impl<'a> Cx<'a> {
 
     fn finish(mut self) -> Vec<Diag> {
         let allows = std::mem::take(&mut self.allows);
-        self.diags.retain(|d| !allows.contains(&(d.line, d.rule)));
+        let covers = |&(line, rule): &(usize, &str), d: &Diag| {
+            d.rule == rule && (d.line == line || d.line == line + 1)
+        };
+        for allow in &allows {
+            if !self.diags.iter().any(|d| covers(allow, d)) {
+                self.diag(
+                    allow.0,
+                    "lint-allow",
+                    format!("`lint-allow({})` suppresses nothing; remove it", allow.1),
+                );
+            }
+        }
+        self.diags
+            .retain(|d| d.rule == "lint-allow" || !allows.iter().any(|a| covers(a, d)));
         self.diags.sort();
         self.diags.dedup();
         self.diags
@@ -180,7 +200,6 @@ fn stems(s: &str) -> Vec<String> {
     words(s).iter().map(|w| stem(w).to_owned()).collect()
 }
 
-/// Content words of prose: stopwords and generic item-kind nouns removed.
 fn prose_words(s: &str) -> Vec<String> {
     words(s)
         .into_iter()
@@ -191,6 +210,21 @@ fn prose_words(s: &str) -> Vec<String> {
 
 fn all_covered(prose: &str, known: &HashSet<String>) -> bool {
     prose.chars().any(char::is_alphanumeric) && prose_words(prose).iter().all(|w| known.contains(w))
+}
+
+fn restating_clause(prose: &str, known: &HashSet<String>) -> bool {
+    prose
+        .split(['.', ',', ';', ':', '(', ')', '`'])
+        .any(|clause| prose_words(clause).len() >= 2 && all_covered(clause, known))
+}
+
+const WHY_RULE: &str = "comment-without-why";
+const WHY_MSG: &str = "comments state why, never what or how: give the reason (because, since, so, otherwise, unless) or delete it";
+const WHY_WORDS: [&str; 5] = ["because", "since", "so", "otherwise", "unless"];
+
+fn states_why(prose: &str) -> bool {
+    words(prose).iter().any(|w| WHY_WORDS.contains(&w.as_str()))
+        || prose.to_lowercase().contains("in case")
 }
 
 fn is_comment(t: &SyntaxToken) -> bool {
@@ -206,10 +240,8 @@ fn comments(cx: &mut Cx<'_>, root: &SyntaxNode, stem_name: &str) {
     for tok in root
         .descendants_with_tokens()
         .filter_map(SyntaxElement::into_token)
+        .filter(is_comment)
     {
-        if !is_comment(&tok) {
-            continue;
-        }
         let raw = tok.text();
         let off: usize = tok.text_range().start().into();
         let line = cx.line_of(off);
@@ -267,12 +299,14 @@ fn comments(cx: &mut Cx<'_>, root: &SyntaxNode, stem_name: &str) {
             .map(|(_, c)| c.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        if all_covered(&prose, &known) {
+        if all_covered(&prose, &known) || restating_clause(&prose, &known) {
             cx.diag(
                 lines.first().map_or(1, |l| l.0),
                 "redundant-doc",
                 format!("doc restates the item name: `{}`", prose.trim()),
             );
+        } else if !states_why(&prose) {
+            cx.diag(lines.first().map_or(1, |l| l.0), WHY_RULE, WHY_MSG.into());
         }
     }
     plain_groups(cx, plain);
@@ -282,14 +316,13 @@ fn header_idents(node: &SyntaxNode) -> HashSet<String> {
     let mut out = HashSet::new();
     let mut it = node.preorder_with_tokens();
     while let Some(ev) = it.next() {
-        match ev {
-            WalkEvent::Enter(NodeOrToken::Node(n)) if n != *node && skipped_in_header(n.kind()) => {
+        let WalkEvent::Enter(el) = ev else { continue };
+        match el {
+            NodeOrToken::Node(n) if n != *node && skipped_in_header(n.kind()) => {
                 it.skip_subtree();
             }
-            WalkEvent::Enter(NodeOrToken::Token(t)) if t.kind() == SyntaxKind::IDENT => {
-                out.extend(stems(t.text()));
-            }
-            _ => {}
+            NodeOrToken::Token(t) if t.kind() == SyntaxKind::IDENT => out.extend(stems(t.text())),
+            NodeOrToken::Node(_) | NodeOrToken::Token(_) => {}
         }
     }
     out
@@ -314,8 +347,10 @@ fn plain_groups(cx: &mut Cx<'_>, plain: Vec<(usize, bool, String)>) {
         }
     }
     for g in groups {
-        let (first, trailing) = (g[0].0, g[0].1);
-        let last = g[g.len() - 1].0;
+        let (Some(head), Some(tail)) = (g.first(), g.last()) else {
+            continue;
+        };
+        let (first, trailing, last) = (head.0, head.1, tail.0);
         let body = g
             .iter()
             .map(|c| c.2.as_str())
@@ -335,9 +370,7 @@ fn plain_groups(cx: &mut Cx<'_>, plain: Vec<(usize, bool, String)>) {
         } else {
             cx.line_text(last + 1).to_owned()
         };
-        if code.trim().is_empty() || code.trim_start().starts_with("//") {
-            continue;
-        }
+        let has_code = !code.trim().is_empty() && !code.trim_start().starts_with("//");
         let known: HashSet<String> = stems(
             &OPERATOR_WORDS
                 .iter()
@@ -345,176 +378,84 @@ fn plain_groups(cx: &mut Cx<'_>, plain: Vec<(usize, bool, String)>) {
         )
         .into_iter()
         .collect();
-        if all_covered(&body, &known) {
+        if has_code && all_covered(&body, &known) {
             cx.diag(
                 first,
                 "redundant-comment",
                 format!("comment restates the code: `{body}`"),
             );
+        } else if !states_why(&body) {
+            cx.diag(first, WHY_RULE, WHY_MSG.into());
         }
     }
 }
 
+/// `// done;` parses as a statement, so bare words alone do not count as code.
 fn looks_like_code(body: &str) -> bool {
     let body = body.trim();
     if !(body.ends_with(';') || body.ends_with('}')) {
         return false;
     }
-    let ok = |src: &str| SourceFile::parse(src, Edition::CURRENT).errors().is_empty();
-    ok(body) || ok(&format!("fn _w() {{\n{body}\n}}"))
-}
-
-fn code(cx: &mut Cx<'_>, root: &SyntaxNode) {
-    let std_names = std_imports(root);
-    for node in root.descendants() {
-        let offset = node.text_range().start().into();
-        match node.kind() {
-            SyntaxKind::FN | SyntaxKind::BLOCK_EXPR | SyntaxKind::CLOSURE_EXPR
-                if is_async(&node) =>
-            {
-                blocking_calls(cx, &node, &std_names);
-            }
-            SyntaxKind::PATH_SEGMENT if first_token_is(&node, "Box") && boxes_dyn_error(&node) => {
-                cx.at(
-                    offset,
-                    "forbidden-error-types",
-                    "`Box<dyn Error>`: use color_eyre::Report".into(),
-                );
-            }
-            _ => {}
-        }
-    }
-    for tok in root
-        .descendants_with_tokens()
-        .filter_map(SyntaxElement::into_token)
-    {
-        if tok.kind() == SyntaxKind::IDENT && tok.text() == "anyhow" {
-            cx.at(
-                tok.text_range().start().into(),
-                "forbidden-error-types",
-                "`anyhow`: use color_eyre".into(),
-            );
-        }
-    }
-}
-
-fn first_token_is(node: &SyntaxNode, name: &str) -> bool {
-    node.first_token().is_some_and(|t| t.text() == name)
-}
-
-fn is_async(node: &SyntaxNode) -> bool {
-    node.children_with_tokens()
-        .any(|e| e.kind() == SyntaxKind::ASYNC_KW)
-}
-
-fn boxes_dyn_error(segment: &SyntaxNode) -> bool {
-    segment
-        .descendants()
-        .find(|n| n.kind() == SyntaxKind::DYN_TRAIT_TYPE)
-        .and_then(|dy| dy.descendants().find(|n| n.kind() == SyntaxKind::PATH))
-        .and_then(|p| p.last_token())
-        .is_some_and(|t| t.text() == "Error")
-}
-
-/// Names brought into scope by `use std::...` (tokio paths excluded), e.g. `fs`, `Command`.
-fn std_imports(root: &SyntaxNode) -> HashSet<String> {
-    root.descendants()
-        .filter(|n| n.kind() == SyntaxKind::USE)
-        .filter(|n| {
-            n.descendants_with_tokens()
-                .filter_map(SyntaxElement::into_token)
-                .any(|t| t.text() == "std")
-        })
-        .flat_map(|n| {
-            n.descendants_with_tokens()
-                .filter_map(SyntaxElement::into_token)
-                .collect::<Vec<_>>()
-        })
-        .filter(|t| t.kind() == SyntaxKind::IDENT)
-        .map(|t| t.text().to_owned())
-        .collect()
-}
-
-fn blocking_calls(cx: &mut Cx<'_>, root: &SyntaxNode, std_names: &HashSet<String>) {
-    let mut it = root.preorder();
-    while let Some(ev) = it.next() {
-        let WalkEvent::Enter(n) = ev else { continue };
-        // Sync closures and nested fns are the sanctioned home for blocking work (spawn_blocking).
-        if n != *root
-            && matches!(n.kind(), SyntaxKind::FN | SyntaxKind::CLOSURE_EXPR)
-            && !is_async(&n)
-        {
-            it.skip_subtree();
-            continue;
-        }
-        let what = match n.kind() {
-            SyntaxKind::CALL_EXPR => n
-                .first_child()
-                .filter(|c| c.kind() == SyntaxKind::PATH_EXPR)
-                .and_then(|c| {
-                    blocking_path(
-                        &c.text().to_string().replace(char::is_whitespace, ""),
-                        std_names,
-                    )
-                }),
-            SyntaxKind::METHOD_CALL_EXPR => blocking_method(&n),
-            _ => None,
-        };
-        if let Some(what) = what {
-            cx.at(
-                n.text_range().start().into(),
-                "blocking-in-async",
-                format!("blocking `{what}` inside async code"),
-            );
-        }
-    }
-}
-
-fn blocking_path(path: &str, std_names: &HashSet<String>) -> Option<String> {
-    let segs: Vec<&str> = path.split("::").collect();
-    let segs = match segs.as_slice() {
-        ["std", rest @ ..] => rest,
-        [first, ..] if std_names.contains(*first) => segs.as_slice(),
-        _ => return None,
+    let parses = |src: &str| {
+        let file = SourceFile::parse(src, Edition::Edition2024);
+        file.errors().is_empty().then(|| file.syntax_node())
     };
-    let blocking = matches!(
-        segs,
-        ["fs" | "Command", ..]
-            | ["thread", "sleep"]
-            | ["sleep" | "stdin"]
-            | ["io", "stdin"]
-            | ["process", "Command", ..]
-    ) || segs.last() == Some(&"block_on");
-    blocking.then(|| path.to_owned())
+    if let Some(root) = parses(body) {
+        return root.children().next().is_some();
+    }
+    parses(&format!("fn _w() {{\n{body}\n}}"))
+        .and_then(|root| {
+            root.descendants()
+                .find(|n| n.kind() == SyntaxKind::STMT_LIST)
+        })
+        .is_some_and(|stmts| stmts.descendants().any(|n| is_code_only(n.kind())))
 }
 
-fn blocking_method(call: &SyntaxNode) -> Option<String> {
-    let name = call
-        .children()
-        .find(|c| c.kind() == SyntaxKind::NAME_REF)?
-        .text()
-        .to_string();
-    let awaited = call
-        .parent()
-        .is_some_and(|p| p.kind() == SyntaxKind::AWAIT_EXPR);
-    let blocking = name == "block_on"
-        || (!awaited && matches!(name.as_str(), "recv" | "recv_timeout" | "blocking_recv"));
-    blocking.then(|| format!(".{name}()"))
+const fn is_code_only(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::CALL_EXPR
+            | SyntaxKind::METHOD_CALL_EXPR
+            | SyntaxKind::MACRO_CALL
+            | SyntaxKind::LET_STMT
+            | SyntaxKind::BIN_EXPR
+            | SyntaxKind::FIELD_EXPR
+            | SyntaxKind::INDEX_EXPR
+            | SyntaxKind::REF_EXPR
+            | SyntaxKind::TRY_EXPR
+            | SyntaxKind::AWAIT_EXPR
+            | SyntaxKind::RETURN_EXPR
+            | SyntaxKind::IF_EXPR
+            | SyntaxKind::MATCH_EXPR
+            | SyntaxKind::FOR_EXPR
+            | SyntaxKind::WHILE_EXPR
+            | SyntaxKind::LOOP_EXPR
+            | SyntaxKind::CLOSURE_EXPR
+            | SyntaxKind::FN
+            | SyntaxKind::STRUCT
+            | SyntaxKind::ENUM
+            | SyntaxKind::IMPL
+            | SyntaxKind::USE
+    )
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    fn clean(src: &str) {
-        assert_eq!(rules(src), Vec::<&str>::new(), "{src}");
-    }
-
-    fn rules(src: &str) -> Vec<&'static str> {
-        lint_source(Path::new("queue.rs"), src)
+    pub fn rules_at(path: &str, src: &str) -> Vec<&'static str> {
+        lint_source(Path::new(path), src, &Project::default())
             .iter()
             .map(|d| d.rule)
             .collect()
+    }
+
+    pub fn rules(src: &str) -> Vec<&'static str> {
+        rules_at("queue.rs", src)
+    }
+
+    pub fn clean(src: &str) {
+        assert_eq!(rules(src), Vec::<&str>::new(), "{src}");
     }
 
     #[test]
@@ -532,19 +473,31 @@ mod tests {
     #[test]
     fn redundant_doc_spares_informative_docs() {
         for src in [
-            "struct S {\n    /// Char index into input, not a byte offset.\n    cursor: usize,\n}",
-            "struct S {\n    /// 0..=100.\n    volume: u8,\n}",
-            "/// Volume in percent.\nfn volume() {}",
-            "/// Blocks until the device is ready.\nfn open() {}",
+            "struct S {\n    /// Char index, since input may hold multibyte chars.\n    cursor: usize,\n}",
+            "struct S {\n    /// Percent, because mpv takes 0..=100.\n    volume: u8,\n}",
+            "/// Blocks until the device is ready, so call it off the UI thread.\nfn open() {}",
         ] {
             clean(src);
         }
     }
 
     #[test]
+    fn redundant_doc_flags_a_restating_clause() {
+        assert_eq!(
+            rules("/// The play queue, oldest first.\nstruct PlayQueue {}"),
+            ["redundant-doc"]
+        );
+        assert_eq!(
+            rules("/// Draws the frame; skipped while minimized.\nfn draw_frame() {}"),
+            ["redundant-doc"]
+        );
+        clean("/// Capped at 500, since mpv slows down past that.\nstruct PlayQueue {}");
+    }
+
+    #[test]
     fn module_doc_uses_file_stem() {
         assert_eq!(rules("//! Queue.\nfn f() {}"), ["redundant-doc"]);
-        clean("//! Ring buffer shared with the audio thread.\nfn f() {}");
+        clean("//! Shared with the audio thread, so writers never block.\nfn f() {}");
     }
 
     #[test]
@@ -557,7 +510,7 @@ mod tests {
             rules("fn f() { let mut i = 0; i += 1; // increment i\n}"),
             ["redundant-comment"]
         );
-        clean("fn f() {\n    // mpv reports seconds, we want ms\n    let t = secs * 1000;\n}");
+        clean("fn f() {\n    // mpv reports seconds, so scale to ms\n    let t = secs * 1000;\n}");
     }
 
     #[test]
@@ -570,65 +523,54 @@ mod tests {
             rules("// fn old() {\n//     1;\n// }\nfn f() {}"),
             ["commented-out-code"]
         );
-        clean("fn f() {\n    // Retry; the API flakes under load.\n    g();\n}");
+        clean("fn f() {\n    // Retry, since the API flakes under load.\n    g();\n}");
+        assert_eq!(
+            rules("fn f() {\n    // done;\n    g();\n}"),
+            ["comment-without-why"]
+        );
     }
 
     #[test]
     fn todo_marker() {
-        assert_eq!(rules("// TODO: later\nfn f() {}"), ["todo-marker"]);
-        assert_eq!(rules("/// FIXME later\nfn f() {}"), ["todo-marker"]);
-        clean("// the todo list view\nfn f() {}");
+        assert_eq!(rules("// TODO: later, since x\nfn f() {}"), ["todo-marker"]);
+        assert_eq!(
+            rules("/// FIXME later because x\nfn f() {}"),
+            ["todo-marker"]
+        );
+        clean("// todo list view first, since users land there\nfn f() {}");
     }
 
     #[test]
-    fn blocking_in_async() {
-        let blocked = [
-            "async fn f() { std::thread::sleep(d); }",
-            "use std::fs;\nasync fn f() { fs::read(p); }",
-            "use std::process::Command;\nasync fn f() { Command::new(\"x\"); }",
-            "async fn f() { rx.recv(); }",
-            "fn g() { let _ = async { rt.block_on(x) }; }",
-            "async fn f() { std::io::stdin(); }",
-        ];
-        for src in blocked {
-            assert_eq!(rules(src), ["blocking-in-async"], "{src}");
-        }
-        let fine = [
-            "fn f() { std::thread::sleep(d); }",
-            "use tokio::fs;\nasync fn f() { fs::read(p).await; }",
-            "async fn f() { rx.recv().await; }",
-            "async fn f() { spawn_blocking(|| std::fs::read(p)); }",
-            "async fn f() { tokio::time::sleep(d).await; }",
-        ];
-        for src in fine {
-            clean(src);
-        }
-    }
-
-    #[test]
-    fn forbidden_error_types() {
+    fn comments_must_state_why() {
         for src in [
-            "use anyhow::Result;",
-            "fn f() -> Result<(), Box<dyn Error>> { Ok(()) }",
-            "fn f() -> Result<(), Box<dyn std::error::Error + Send + Sync>> { Ok(()) }",
+            "fn f() {\n    // parse the header\n    g();\n}",
+            "/// Char index into input, not a byte offset.\nstruct Cursor;",
+            "//! Ring buffer shared with the audio thread.\nfn f() {}",
+            "fn f() {\n    // anything else is ignored\n    g();\n}",
         ] {
-            assert_eq!(rules(src), ["forbidden-error-types"], "{src}");
+            assert_eq!(rules(src), ["comment-without-why"], "{src}");
         }
-        clean("fn f() -> color_eyre::Result<()> { Ok(()) }\nfn g(f: Box<dyn Fn()>) {}");
-    }
-
-    #[test]
-    fn mod_rs_is_flagged() {
-        assert_eq!(lint_source(Path::new("src/ui/mod.rs"), "").len(), 1);
+        clean(
+            "fn f() {\n    // yt-dlp exits 1 on the homepage URL, so its status is ignored\n    g();\n}",
+        );
+        clean("/// Char index, since `input` may hold multibyte chars.\nstruct Cursor;");
     }
 
     #[test]
     fn escapes_need_a_reason() {
-        clean("// lint-allow(todo-marker): tracked upstream\n// TODO: x\nfn f() {}");
+        clean("// lint-allow(todo-marker): tracked upstream\n// TODO: x, because y\nfn f() {}");
         assert_eq!(
-            rules("// lint-allow(todo-marker)\n// TODO: x\nfn f() {}"),
+            rules("// lint-allow(todo-marker)\n// TODO: x, because y\nfn f() {}"),
             ["lint-allow", "todo-marker"]
         );
         assert_eq!(rules("// lint-allow(nope): why\nfn f() {}"), ["lint-allow"]);
+    }
+
+    #[test]
+    fn unused_escape_is_flagged() {
+        assert_eq!(
+            rules("// lint-allow(todo-marker): stale\nfn f() {}"),
+            ["lint-allow"]
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! ytmusic-tui — a lightweight, beautiful `YouTube` Music terminal client.
+//! Terminal client for `YouTube` Music; mpv handles playback so the UI never blocks on audio.
 
 mod api;
 mod app;

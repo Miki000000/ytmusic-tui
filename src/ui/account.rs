@@ -1,5 +1,3 @@
-//! Google account popup.
-
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::Style;
@@ -9,7 +7,7 @@ use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph, Wrap
 use super::theme::{
     self, BASE, GREEN, MAUVE, PEACH, PINK, RED, SKY, SUBTEXT, SURFACE, TEXT, YELLOW, bold, dim, fg,
 };
-use crate::state::{AccountPopup, AuthStatus, State};
+use crate::state::{AuthStatus, State};
 
 const NOTE: &str = "Uses your browser's YouTube Music session (yt-dlp). Make sure you're signed in at music.youtube.com";
 
@@ -28,7 +26,7 @@ fn brand(arg: &str) -> theme::Rgb {
 pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     let auth = state.auth;
     let tick = state.tick;
-    let Some(acc) = state.account.as_mut() else {
+    let Some(acc) = state.account.as_ref() else {
         return;
     };
     let logged_in = auth == AuthStatus::LoggedIn;
@@ -65,7 +63,7 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
         AuthStatus::LoggedOut => Line::styled("○ Not signed in", dim()),
     };
     frame.render_widget(Paragraph::new(status_line), status);
-    option_rows(frame, body, acc, tick, auth == AuthStatus::LoggedIn);
+    option_rows(frame, body, state, auth == AuthStatus::LoggedIn);
     frame.render_widget(
         Paragraph::new(NOTE)
             .style(fg(SUBTEXT))
@@ -74,13 +72,11 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     );
 }
 
-fn option_rows(
-    frame: &mut Frame<'_>,
-    body: Rect,
-    acc: &mut AccountPopup,
-    tick: u64,
-    logged_in: bool,
-) {
+fn option_rows(frame: &mut Frame<'_>, body: Rect, state: &mut State, logged_in: bool) {
+    let tick = state.tick;
+    let Some(acc) = state.account.as_ref() else {
+        return;
+    };
     let hint_h = u16::from(acc.sources.is_empty()) * 2;
     if acc.busy {
         let name = acc
@@ -111,7 +107,7 @@ fn option_rows(
             .map(|src| {
                 ListItem::new(Line::from(vec![
                     Span::styled("◉ ", fg(brand(&src.arg))),
-                    Span::styled(src.label.as_str(), fg(TEXT)),
+                    Span::styled(src.label.clone(), fg(TEXT)),
                 ]))
             })
             .collect();
@@ -124,6 +120,9 @@ fn option_rows(
         let list = List::new(items)
             .highlight_style(Style::new().bg(theme::color(BASE)).bold())
             .highlight_symbol(Line::styled("▌ ", fg(MAUVE)));
-        frame.render_stateful_widget(list, body, &mut acc.list);
+        let Some(list_state) = state.account.as_mut().map(|a| &mut a.list) else {
+            return;
+        };
+        frame.render_stateful_widget(list, body, list_state);
     }
 }

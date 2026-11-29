@@ -74,8 +74,8 @@ struct App {
 }
 
 pub async fn run() -> Result<()> {
-    // tmux never answers the capability query, and the abandoned reader thread then swallows
-    // keystrokes. Elsewhere the query must run before `ratatui::init`.
+    // tmux never answers the capability query, so skip it there: the abandoned reader thread
+    // would swallow keystrokes. Elsewhere the query must run before `ratatui::init`.
     let picker = if std::env::var_os("TMUX").is_some() {
         Picker::halfblocks()
     } else {
@@ -137,7 +137,7 @@ async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker) -> Result<()
         tokio::select! {
             _ = tick.tick() => {
                 app.on_tick();
-                terminal.draw(|f| ui::draw(f, &mut app.state))?;
+                terminal.draw(|f| ui::draw(f, &mut app.state)).map(|_| ())?;
             }
             Some(event) = events.next() => {
                 if let Event::Key(key) = event? {
@@ -154,9 +154,9 @@ async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker) -> Result<()
 impl App {
     fn spawn(&self, fut: impl Future<Output = Msg> + Send + 'static) {
         let tx = self.tx.clone();
-        tokio::spawn(async move {
-            tx.send(fut.await).ok();
-        });
+        drop(tokio::spawn(async move {
+            drop(tx.send(fut.await));
+        }));
     }
 
     fn toast(&mut self, level: ToastLevel, text: impl Into<String>) {
@@ -246,7 +246,11 @@ impl App {
                 replace,
                 tracks,
             } => self.on_radio(seed, replace, tracks),
-            _ => {}
+            Msg::Search(..)
+            | Msg::Browse(..)
+            | Msg::Lyrics(..)
+            | Msg::Cover(..)
+            | Msg::Library { .. } => {}
         }
     }
 
@@ -592,7 +596,7 @@ impl App {
 
     fn logout(&mut self) {
         let api = self.api.clone();
-        tokio::spawn(async move { api.deauthenticate().await });
+        drop(tokio::spawn(async move { api.deauthenticate().await }));
         auth::forget();
         self.state.account = None;
         self.state.auth = AuthStatus::LoggedOut;

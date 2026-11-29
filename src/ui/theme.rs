@@ -1,5 +1,3 @@
-//! Catppuccin-Mocha-like palette plus integer RGB gradient helpers.
-
 use std::time::Duration;
 
 use ratatui::style::{Color, Modifier, Style};
@@ -67,7 +65,6 @@ pub fn mix(a: Rgb, b: Rgb, permille: u16) -> Rgb {
     )
 }
 
-/// `permille` in 0..=1000 along the stops, evenly spaced.
 pub fn gradient(stops: &[Rgb], permille: u16) -> Rgb {
     let segs = stops.len().saturating_sub(1).max(1);
     let scaled = usize::from(permille.min(1000)) * segs;
@@ -78,7 +75,6 @@ pub fn gradient(stops: &[Rgb], permille: u16) -> Rgb {
     mix(a, b, local)
 }
 
-/// Position `pos` of `len` as permille.
 pub fn ratio(pos: usize, len: usize) -> u16 {
     let last = len.saturating_sub(1).max(1);
     u16::try_from((pos * 1000 / last).min(1000)).unwrap_or(1000)
@@ -92,7 +88,6 @@ pub fn gradient_spans(text: &str, stops: &[Rgb]) -> Vec<Span<'static>> {
         .collect()
 }
 
-/// Display-width truncation that ends in `…` when `s` does not fit in `max` columns.
 pub fn ellipsize(s: &str, max: usize) -> String {
     if Span::raw(s).width() <= max {
         return s.to_owned();
@@ -111,7 +106,6 @@ pub fn ellipsize(s: &str, max: usize) -> String {
     out
 }
 
-/// Wraps at a word boundary onto at most two lines, ellipsizing the second.
 pub fn wrap2(s: &str, max: usize) -> Vec<String> {
     if Span::raw(s).width() <= max {
         return vec![s.to_owned()];
@@ -137,7 +131,6 @@ pub fn wrap2(s: &str, max: usize) -> Vec<String> {
     ]
 }
 
-/// `v` in 0..=1 scaled onto `0..=max`, rounded.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,

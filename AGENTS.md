@@ -15,14 +15,28 @@ nix develop -c cargo machete
 nix develop -c cargo deny check
 ```
 
-`cargo xtask lint` is the project's semantic linter. Suppress a finding only with `// lint-allow(rule): reason` on the offending line, and only when justified.
+`.githooks/pre-commit` (wired by the dev shell) runs all of the above plus a dev `cargo build`; never commit with `--no-verify`.
+
+`cargo xtask lint` is the project's semantic linter, AST-based and deterministic (no types; names resolve through `use` items only). Suppress a finding only with `// lint-allow(rule): reason` on the offending line or the one above, and only when justified; an allow that suppresses nothing is itself an error.
+
+|Rule|Enforces|
+|---|---|
+|`comment-without-why`|every comment and doc gives a reason (`because`/`since`/`so`/`otherwise`/`unless`/`in case`)|
+|`redundant-doc` / `redundant-comment`|a doc, or any clause of it, made only of words from the item header; a comment made only of words from the next code line|
+|`commented-out-code`, `todo-marker`|no dead code or TODO/FIXME/XXX/HACK in comments|
+|`blocking-in-async`|no blocking std calls, `block_on`, `blocking_*`, std `.recv()` in async bodies, including `select!`/`join!` arms and format-style macro args|
+|`forbidden-error-types`|no `Box<dyn std::error::Error>`; `anyhow` is banned in `deny.toml`|
+|`credential-file-mode`|`src/auth.rs` creates files only via one `OpenOptions` chain with `.mode(0o600)`|
+|`playback-cookies`|`src/player.rs` and `src/app/prefetch.rs` never mention cookies or `crate::auth`|
+|`state-boundary`|`State` structs are named only in `app`, `ui`, `state.rs`, `main.rs`|
+|`ui-state-write`|ui mutates only `list`/`scroll`/`cover` places rooted at the `state` parameter: borrow `&mut state.browse.list`, never `&mut state.browse`; narrow options with `.as_mut().map(\|a\| &mut a.list)`|
 
 ## Hard rules
 
-- No redundant comments. Comment only a non-obvious why, invariant or unit, in one line.
-  - Bad: `/// Draw one frame`, `/// The play queue`, `// increment i`.
-  - Good: `// mpv reports seconds as f64; clamp so a stale reply cannot seek past the end`.
-  - Doc comments and module `//!` docs only when they add information beyond the identifier.
+- Comments are rare and say only **why** code exists, never what it does or how. Most code needs none; delete a comment rather than rephrase it.
+  - Every comment and doc states its reason with `because`, `since`, `so`, `otherwise`, `unless` or `in case` (`comment-without-why`).
+  - Bad: `/// Draw one frame`, `/// The play queue`, `// increment i`, `/// Char index into input`.
+  - Good: `// mpv reports seconds as f64, so clamp in case a stale reply seeks past the end`.
 - Strict lints live in `Cargo.toml` `[lints]` (clippy all+pedantic deny, nursery warn; unwrap/expect/panic/string_slice/allow_attributes denied). Use `#[expect(lint, reason = "...")]` only when truly justified; never `#[allow]`.
 - Errors: `color_eyre::Result`; no panics.
 - Never block the UI thread or an async task: long or blocking work goes to tokio tasks or `std::thread`.

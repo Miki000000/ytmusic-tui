@@ -3,7 +3,6 @@ use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CookieSource {
     pub label: String,
-    /// yt-dlp `--cookies-from-browser` value.
     pub arg: String,
 }
 
@@ -11,7 +10,6 @@ pub struct CookieSource {
 pub struct Track {
     pub id: String,
     pub title: String,
-    /// Artist names joined with ", ".
     pub artists: String,
     pub album: Option<String>,
     pub duration: Option<Duration>,

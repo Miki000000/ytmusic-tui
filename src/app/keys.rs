@@ -24,6 +24,10 @@ fn byte_index(s: &str, chars: usize) -> usize {
     s.char_indices().nth(chars).map_or(s.len(), |(i, _)| i)
 }
 
+fn remove_char(s: &mut String, chars: usize) {
+    s.replace_range(byte_index(s, chars)..byte_index(s, chars + 1), "");
+}
+
 impl App {
     pub(super) fn on_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
@@ -55,17 +59,34 @@ impl App {
                 s.cursor += 1;
             }
             KeyCode::Backspace if s.cursor > 0 => {
-                s.input.remove(byte_index(&s.input, s.cursor - 1));
+                remove_char(&mut s.input, s.cursor - 1);
                 s.cursor -= 1;
             }
             KeyCode::Delete if s.cursor < len => {
-                s.input.remove(byte_index(&s.input, s.cursor));
+                remove_char(&mut s.input, s.cursor);
             }
             KeyCode::Left => s.cursor = s.cursor.saturating_sub(1),
             KeyCode::Right => s.cursor = (s.cursor + 1).min(len),
             KeyCode::Home => s.cursor = 0,
             KeyCode::End => s.cursor = len,
-            _ => {}
+            KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Insert
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::F(_)
+            | KeyCode::Null
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Modifier(_)
+            | KeyCode::Backspace
+            | KeyCode::Delete => {}
         }
     }
 
@@ -80,7 +101,9 @@ impl App {
         } else {
             (i + all.len() - 1) % all.len()
         };
-        self.state.search.kind = all[i];
+        if let Some(kind) = all.get(i) {
+            self.state.search.kind = *kind;
+        }
         if !self.state.search.query.is_empty() {
             self.state.search.input.clone_from(&self.state.search.query);
             self.search();
@@ -106,13 +129,7 @@ impl App {
                     self.load_library();
                 }
             }
-            KeyCode::Char('L') => {
-                self.state.account = Some(AccountPopup {
-                    list: ListState::default().with_selected(Some(0)),
-                    busy: false,
-                    sources: crate::browsers::detect(),
-                });
-            }
+            KeyCode::Char('L') => self.open_account(),
             KeyCode::Char('2') => self.state.view = View::Queue,
             KeyCode::Char('3') => self.state.view = View::Lyrics,
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(true),
@@ -145,27 +162,56 @@ impl App {
                 q.shuffle = !q.shuffle;
                 q.reset_history();
             }
-            KeyCode::Char('r') => {
-                let q = &mut self.state.queue;
-                q.repeat = match q.repeat {
-                    Repeat::Off => Repeat::All,
-                    Repeat::All => Repeat::One,
-                    Repeat::One => Repeat::Off,
-                };
-            }
-            KeyCode::Char('R') => {
-                if let Some(seed) = self
-                    .selected_track()
-                    .or_else(|| self.state.queue.current_track().cloned())
-                {
-                    self.start_radio(seed, true);
-                }
-            }
+            KeyCode::Char('r') => self.cycle_repeat(),
+            KeyCode::Char('R') => self.radio_from_selection(),
             KeyCode::Char('o') => self.state.queue.autoplay = !self.state.queue.autoplay,
             KeyCode::Char('d') => self.remove_selected(),
             KeyCode::Char('J') => self.move_selected(true),
             KeyCode::Char('K') => self.move_selected(false),
-            _ => {}
+            KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::F(_)
+            | KeyCode::Char(_)
+            | KeyCode::Null
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Modifier(_) => {}
+        }
+    }
+
+    fn open_account(&mut self) {
+        self.state.account = Some(AccountPopup {
+            list: ListState::default().with_selected(Some(0)),
+            busy: false,
+            sources: crate::browsers::detect(),
+        });
+    }
+
+    const fn cycle_repeat(&mut self) {
+        let q = &mut self.state.queue;
+        q.repeat = match q.repeat {
+            Repeat::Off => Repeat::All,
+            Repeat::All => Repeat::One,
+            Repeat::One => Repeat::Off,
+        };
+    }
+
+    fn radio_from_selection(&mut self) {
+        if let Some(seed) = self
+            .selected_track()
+            .or_else(|| self.state.queue.current_track().cloned())
+        {
+            self.start_radio(seed, true);
         }
     }
 
@@ -323,7 +369,6 @@ impl App {
         }
     }
 
-    /// Library lists replace the queue like Browse; search results are queued after the current track.
     fn play_song(&mut self, songs: Vec<Track>, i: usize, replace_queue: bool) {
         let q = &mut self.state.queue;
         let at = if replace_queue {
@@ -352,7 +397,9 @@ impl App {
         } else {
             (i + all.len() - 1) % all.len()
         };
-        self.state.library.section = all[i];
+        if let Some(section) = all.get(i) {
+            self.state.library.section = *section;
+        }
         self.load_library();
     }
 
@@ -366,16 +413,41 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') => self.state.account = None,
             KeyCode::Char('j') | KeyCode::Down => step(&mut popup.list, rows, true),
             KeyCode::Char('k') | KeyCode::Up => step(&mut popup.list, rows, false),
-            KeyCode::Enter if !popup.busy => match popup.list.selected() {
-                Some(i) if i < popup.sources.len() => {
-                    popup.busy = true;
-                    let arg = popup.sources[i].arg.clone();
-                    self.login(arg);
+            KeyCode::Enter if !popup.busy => {
+                if let Some(i) = popup.list.selected() {
+                    match popup.sources.get(i).map(|s| s.arg.clone()) {
+                        Some(arg) => {
+                            popup.busy = true;
+                            self.login(arg);
+                        }
+                        None => self.logout(),
+                    }
                 }
-                Some(_) => self.logout(),
-                None => {}
-            },
-            _ => {}
+            }
+            KeyCode::Enter
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Delete
+            | KeyCode::Insert
+            | KeyCode::F(_)
+            | KeyCode::Char(_)
+            | KeyCode::Null
+            | KeyCode::CapsLock
+            | KeyCode::ScrollLock
+            | KeyCode::NumLock
+            | KeyCode::PrintScreen
+            | KeyCode::Pause
+            | KeyCode::Menu
+            | KeyCode::KeypadBegin
+            | KeyCode::Media(_)
+            | KeyCode::Modifier(_)
+            | KeyCode::Backspace => {}
         }
     }
 
@@ -389,7 +461,7 @@ impl App {
         match self.selected_track() {
             Some(t) if self.state.view != View::Queue => {
                 self.toast(ToastLevel::Info, format!("Queued {}", t.title));
-                self.enqueue([t]);
+                self.state.queue.tracks.push(t);
             }
             Some(_) => {}
             None => self.toast(ToastLevel::Info, "Open it and add its songs"),

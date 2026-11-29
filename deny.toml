@@ -15,6 +15,9 @@ allow = [
 
 [bans]
 multiple-versions = "warn"
+deny = [
+  { crate = "anyhow", reason = "use color_eyre" },
+]
 wildcards = "deny"
 
 [sources]

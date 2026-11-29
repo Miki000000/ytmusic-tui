@@ -61,15 +61,14 @@ impl Streams {
         if *expires > now_secs() + EXPIRY_MARGIN_SECS {
             return Some(url.clone());
         }
-        self.cache.remove(id);
+        drop(self.cache.remove(id));
         None
     }
 
     pub fn forget(&mut self, id: &str) {
-        self.cache.remove(id);
+        drop(self.cache.remove(id));
     }
 
-    /// Returns the semaphore to resolve with, or `None` when `id` is cached or already in flight.
     pub fn begin(&mut self, id: &str) -> Option<Arc<Semaphore>> {
         if self.get(id).is_some() || !self.inflight.insert(id.to_owned()) {
             return None;
@@ -78,10 +77,10 @@ impl Streams {
     }
 
     pub fn finish(&mut self, id: String, url: Option<String>) {
-        self.inflight.remove(&id);
+        self.inflight.retain(|x| *x != id);
         if let Some(url) = url {
             let expires = expiry(&url);
-            self.cache.insert(id, (url, expires));
+            drop(self.cache.insert(id, (url, expires)));
         }
     }
 }

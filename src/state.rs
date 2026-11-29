@@ -1,5 +1,3 @@
-//! The renderer may only mutate `ListState`s, scroll offsets and `cover` while drawing.
-
 use std::time::{Duration, Instant};
 
 use ratatui::widgets::ListState;
@@ -11,7 +9,6 @@ use crate::model::{CookieSource, SearchKind, SearchResults, Track};
 pub enum View {
     #[default]
     Search,
-    /// Tracks of an opened album / playlist / artist.
     Browse,
     Queue,
     Lyrics,
@@ -21,11 +18,9 @@ pub enum View {
 #[derive(Debug, Default)]
 pub struct SearchState {
     pub input: String,
-    /// Char index into `input`, not a byte offset.
     pub cursor: usize,
     pub editing: bool,
     pub kind: SearchKind,
-    /// Last submitted query, as opposed to `input` which is still being typed.
     pub query: String,
     pub results: Option<SearchResults>,
     pub list: ListState,
@@ -34,7 +29,6 @@ pub struct SearchState {
 
 #[derive(Debug, Default)]
 pub struct Recommended {
-    /// Names the source, e.g. "Based on your history" or "Trending".
     pub label: String,
     pub tracks: Vec<Track>,
     pub list: ListState,
@@ -44,7 +38,6 @@ pub struct Recommended {
 #[derive(Debug, Default)]
 pub struct BrowseState {
     pub title: String,
-    /// e.g. "Album · Daft Punk · 2013".
     pub subtitle: String,
     pub cover_url: Option<String>,
     pub tracks: Vec<Track>,
@@ -121,9 +114,7 @@ pub struct QueueState {
     pub list: ListState,
     pub shuffle: bool,
     pub repeat: Repeat,
-    /// Append radio tracks when the queue runs out.
     pub autoplay: bool,
-    /// Shuffle play order of the current pass; always ends with `current`.
     history: Vec<usize>,
     rng: u64,
     /// Shuffle pick promised by `peek_next`, so a prefetched track is the one that plays.
@@ -168,7 +159,6 @@ impl QueueState {
         usize::try_from(self.rng % u64::try_from(n).unwrap_or(1)).unwrap_or(0)
     }
 
-    /// `auto` = the track ended on its own (`Repeat::One` replays it).
     pub fn next(&mut self, auto: bool) -> Option<usize> {
         let len = self.tracks.len();
         if len == 0 {
@@ -213,7 +203,7 @@ impl QueueState {
     pub fn prev(&mut self) -> Option<usize> {
         let len = self.tracks.len();
         if self.shuffle && self.history.len() >= 2 {
-            self.history.pop();
+            self.history.truncate(self.history.len() - 1);
             return self.history.last().copied();
         }
         match self.current {
@@ -224,12 +214,11 @@ impl QueueState {
         }
     }
 
-    /// Returns whether the removed track was the current one (`current` is then `None`).
     pub fn remove(&mut self, i: usize) -> bool {
         if i >= self.tracks.len() {
             return false;
         }
-        self.tracks.remove(i);
+        drop(self.tracks.remove(i));
         let was_current = self.current == Some(i);
         self.current = match self.current {
             Some(c) if c == i => None,
@@ -260,7 +249,6 @@ impl QueueState {
 pub enum PlayStatus {
     #[default]
     Stopped,
-    /// Resolving / buffering the stream.
     Loading,
     Playing,
     Paused,
@@ -271,7 +259,6 @@ pub struct Playback {
     pub status: PlayStatus,
     pub position: Duration,
     pub duration: Duration,
-    /// 0..=100.
     pub volume: u8,
 }
 
@@ -289,7 +276,6 @@ impl Default for Playback {
 #[derive(Debug, Default)]
 pub struct LyricsState {
     pub track_id: Option<String>,
-    /// `None` = the track has no lyrics.
     pub text: Option<String>,
     pub scroll: u16,
     pub loading: bool,
@@ -321,9 +307,7 @@ pub struct State {
     pub auth: AuthStatus,
     pub account: Option<AccountPopup>,
     pub cover: Option<StatefulProtocol>,
-    /// 0.0..=1.0 per band, low to high frequency; refreshed every frame.
     pub spectrum: Vec<f32>,
-    /// `false` when audio capture is unavailable and `spectrum` is synthetic.
     pub spectrum_live: bool,
     pub toast: Option<Toast>,
     pub show_help: bool,
@@ -385,15 +369,15 @@ mod tests {
         q.reset_history();
         let mut seen = vec![0];
         while let Some(i) = q.next(true) {
-            assert!(!seen.contains(&i));
+            assert!(!seen.contains(&i), "track {i} repeated");
             q.set_current(i);
             seen.push(i);
         }
-        assert_eq!(seen.len(), 4);
-        let last = seen[2];
-        assert_eq!(q.prev(), Some(last));
+        assert_eq!(seen.len(), 4, "every track visited");
+        let last = seen.get(2).copied().unwrap_or_default();
+        assert_eq!(q.prev(), Some(last), "prev walks shuffle history");
         q.repeat = Repeat::All;
         q.set_current(last);
-        assert!(q.next(true).is_some());
+        assert!(q.next(true).is_some(), "repeat-all keeps going");
     }
 }

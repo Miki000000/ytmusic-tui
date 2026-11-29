@@ -1,5 +1,3 @@
-//! Search, browse, queue and lyrics panes.
-
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::Style;
@@ -104,23 +102,32 @@ fn tabs(
 fn recommended_pane(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     let tick = state.tick;
     let playing = state.queue.current_track().map(|t| t.id.clone());
-    let rec = &mut state.recommended;
-    let sub = if rec.tracks.is_empty() {
+    let sub = if state.recommended.tracks.is_empty() {
         String::new()
     } else {
-        format!("{} songs", rec.tracks.len())
+        format!("{} songs", state.recommended.tracks.len())
     };
-    let block = pane(&format!("✦ {}", rec.label), &sub, !state.search.editing);
+    let block = pane(
+        &format!("✦ {}", state.recommended.label),
+        &sub,
+        !state.search.editing,
+    );
     let inner = block.inner(area).inner(Margin::new(1, 0));
     frame.render_widget(block, area);
-    if !rec.tracks.is_empty() {
+    if !state.recommended.tracks.is_empty() {
         let current = |_: usize, t: &Track| playing.as_deref() == Some(t.id.as_str());
         let marks = Marks {
             tick,
             current: &current,
         };
-        track_table(frame, inner, &mut rec.list, &rec.tracks, &marks);
-    } else if rec.loading {
+        track_table(
+            frame,
+            inner,
+            &mut state.recommended.list,
+            &state.recommended.tracks,
+            &marks,
+        );
+    } else if state.recommended.loading {
         empty_state(
             frame,
             inner,
@@ -147,19 +154,19 @@ fn results_pane(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     }
     let tick = state.tick;
     let playing = state.queue.current_track().map(|t| t.id.clone());
-    let search = &mut state.search;
-    let count = search.results.as_ref().map_or(0, SearchResults::len);
+    let kind = state.search.kind;
+    let count = state.search.results.as_ref().map_or(0, SearchResults::len);
     let sub = if count > 0 {
-        format!("{count} {}", search.kind.label().to_lowercase())
+        format!("{count} {}", kind.label().to_lowercase())
     } else {
         String::new()
     };
-    let block = pane(search.kind.label(), &sub, !search.editing);
+    let block = pane(kind.label(), &sub, !state.search.editing);
     let inner = block.inner(area).inner(Margin::new(1, 0));
     frame.render_widget(block, area);
-    let list = &mut search.list;
-    match &search.results {
-        None if search.loading => {
+    let list = &mut state.search.list;
+    match &state.search.results {
+        None if state.search.loading => {
             empty_state(frame, inner, tick, ("Searching…", ""), Icon::Spinner);
         }
         None => empty_state(
@@ -173,7 +180,7 @@ fn results_pane(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
             Icon::Notes,
         ),
         Some(r) if r.is_empty() => {
-            let hint = format!("Nothing found for “{}”", search.query);
+            let hint = format!("Nothing found for “{}”", state.search.query);
             empty_state(frame, inner, tick, ("No results", &hint), Icon::Notes);
         }
         Some(r) => results_table(frame, inner, list, r, (playing.as_deref(), tick)),
@@ -206,12 +213,12 @@ fn library(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     let tick = state.tick;
     let auth = state.auth;
     let playing = state.queue.current_track().map(|t| t.id.clone());
-    let lib = &mut state.library;
     let active = LibrarySection::ALL
         .iter()
-        .position(|s| *s == lib.section)
+        .position(|s| *s == state.library.section)
         .unwrap_or(0);
-    let count = lib
+    let count = state
+        .library
         .items
         .as_ref()
         .filter(|_| auth == AuthStatus::LoggedIn)
@@ -221,7 +228,7 @@ fn library(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     } else {
         String::new()
     };
-    let block = pane(lib.section.label(), &sub, true);
+    let block = pane(state.library.section.label(), &sub, true);
     let content = block.inner(area);
     frame.render_widget(block, area);
     let [tabs_area, inner] =
@@ -233,12 +240,19 @@ fn library(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
         LibrarySection::ALL.into_iter().map(LibrarySection::label),
         active,
     );
-    if let (AuthStatus::LoggedIn, Some(r)) = (auth, &lib.items)
+    if let (AuthStatus::LoggedIn, Some(r)) = (auth, &state.library.items)
         && !r.is_empty()
     {
-        results_table(frame, inner, &mut lib.list, r, (playing.as_deref(), tick));
+        results_table(
+            frame,
+            inner,
+            &mut state.library.list,
+            r,
+            (playing.as_deref(), tick),
+        );
     } else {
-        let (text, icon) = library_message(auth, lib.items.is_some(), lib.loading);
+        let (text, icon) =
+            library_message(auth, state.library.items.is_some(), state.library.loading);
         empty_state(frame, inner, tick, text, icon);
     }
 }
@@ -348,7 +362,7 @@ fn index_cell(i: usize) -> Cell<'static> {
     Cell::from(Span::styled(format!("{:>2}", i + 1), dim()))
 }
 
-/// The slice of rows that fits the area, with the selection kept in view.
+/// Rows that fit the area, because the selection must stay in view.
 struct Visible {
     start: usize,
     rows: usize,
@@ -467,23 +481,22 @@ fn track_table(
 fn browse(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     let tick = state.tick;
     let playing = state.queue.current_track().map(|t| t.id.clone());
-    let b = &mut state.browse;
-    let sub = if b.tracks.is_empty() {
+    let sub = if state.browse.tracks.is_empty() {
         String::new()
     } else {
-        format!("{} tracks", b.tracks.len())
+        format!("{} tracks", state.browse.tracks.len())
     };
-    let block = pane(&b.title, &sub, true);
+    let block = pane(&state.browse.title, &sub, true);
     let inner = block.inner(area).inner(Margin::new(1, 0));
     frame.render_widget(block, area);
     let [head, body] = Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(inner);
     frame.render_widget(
-        Paragraph::new(Line::styled(b.subtitle.as_str(), fg(SUBTEXT))),
+        Paragraph::new(Line::styled(state.browse.subtitle.as_str(), fg(SUBTEXT))),
         head,
     );
-    if b.loading {
+    if state.browse.loading {
         empty_state(frame, body, tick, ("Loading…", ""), Icon::Spinner);
-    } else if b.tracks.is_empty() {
+    } else if state.browse.tracks.is_empty() {
         empty_state(
             frame,
             body,
@@ -496,8 +509,8 @@ fn browse(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
         track_table(
             frame,
             body,
-            &mut b.list,
-            &b.tracks,
+            &mut state.browse.list,
+            &state.browse.tracks,
             &Marks {
                 tick,
                 current: &current,
@@ -508,17 +521,20 @@ fn browse(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
 
 fn queue(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     let tick = state.tick;
-    let q = &mut state.queue;
-    let total: std::time::Duration = q.tracks.iter().filter_map(|t| t.duration).sum();
-    let sub = if q.tracks.is_empty() {
+    let total: std::time::Duration = state.queue.tracks.iter().filter_map(|t| t.duration).sum();
+    let sub = if state.queue.tracks.is_empty() {
         String::new()
     } else {
-        format!("{} tracks · {}", q.tracks.len(), theme::fmt_time(total))
+        format!(
+            "{} tracks · {}",
+            state.queue.tracks.len(),
+            theme::fmt_time(total)
+        )
     };
     let block = pane("Queue", &sub, true);
     let inner = block.inner(area).inner(Margin::new(1, 0));
     frame.render_widget(block, area);
-    if q.tracks.is_empty() {
+    if state.queue.tracks.is_empty() {
         empty_state(
             frame,
             inner,
@@ -531,13 +547,19 @@ fn queue(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
         );
         return;
     }
-    let current = q.current;
+    let current = state.queue.current;
     let is_current = |i: usize, _: &Track| current == Some(i);
     let marks = Marks {
         tick,
         current: &is_current,
     };
-    track_table(frame, inner, &mut q.list, &q.tracks, &marks);
+    track_table(
+        frame,
+        inner,
+        &mut state.queue.list,
+        &state.queue.tracks,
+        &marks,
+    );
 }
 
 fn lyrics(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
@@ -546,12 +568,11 @@ fn lyrics(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     let block = pane("Lyrics", title, true);
     let inner = block.inner(area).inner(Margin::new(2, 1));
     frame.render_widget(block, area);
-    let l = &mut state.lyrics;
-    if l.loading {
+    if state.lyrics.loading {
         empty_state(frame, inner, tick, ("Fetching lyrics…", ""), Icon::Spinner);
         return;
     }
-    let Some(text) = l.text.as_deref() else {
+    let Some(text) = state.lyrics.text.as_deref() else {
         let hint = if state.queue.current.is_some() {
             "No lyrics for this track"
         } else {
@@ -561,10 +582,10 @@ fn lyrics(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
         return;
     };
     let total = u16::try_from(text.lines().count()).unwrap_or(u16::MAX);
-    l.scroll = l.scroll.min(total.saturating_sub(inner.height));
+    state.lyrics.scroll = state.lyrics.scroll.min(total.saturating_sub(inner.height));
     let lines: Vec<Line<'_>> = text
         .lines()
-        .skip(usize::from(l.scroll))
+        .skip(usize::from(state.lyrics.scroll))
         .take(usize::from(inner.height))
         .map(|line| {
             if line.starts_with('[') {

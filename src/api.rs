@@ -220,7 +220,7 @@ impl Api {
     }
 
     pub async fn deauthenticate(&self) {
-        self.rp.user_auth_remove_cookie().await.ok();
+        drop(self.rp.user_auth_remove_cookie().await);
     }
 
     pub async fn library(&self, section: LibrarySection) -> Result<SearchResults> {
