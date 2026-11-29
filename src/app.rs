@@ -2,8 +2,6 @@ mod covers;
 mod keys;
 mod report;
 
-use report::log;
-
 mod prefetch;
 
 use std::path::PathBuf;
@@ -21,6 +19,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::api::{self, Api, Page, Pager};
+use crate::applog::log;
 use crate::auth;
 use crate::model::{
     Album, Artist, Collection, CookieSource, HomeSection, LibrarySection, Playlist, SearchResults,
@@ -249,7 +248,15 @@ fn new_app(
 
 async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker, ytdlp: PathBuf) -> Result<()> {
     let (mut app, mut rx, mut player_rx) = new_app(picker, ytdlp)?;
-    if let Some(cookies) = tokio::task::spawn_blocking(auth::load).await? {
+    let stored = tokio::task::spawn_blocking(|| match auth::load() {
+        Ok(cookies) => cookies,
+        Err(error) => {
+            log("read saved cookies", &format!("{error:#}"));
+            None
+        }
+    })
+    .await?;
+    if let Some(cookies) = stored {
         app.start_session(cookies);
     } else {
         app.load_home();
@@ -693,6 +700,7 @@ impl App {
             PlayerEvent::Ended => self.advance(Advance::Auto),
             PlayerEvent::Failed(reason) => self.on_failed(&reason),
             PlayerEvent::Buffering => self.toast(ToastLevel::Info, "Buffering to seek…"),
+            PlayerEvent::Degraded(detail) => log("player", &detail),
             PlayerEvent::SeekFailed(reason) => {
                 self.fail_with("Couldn't seek", &reason);
             }

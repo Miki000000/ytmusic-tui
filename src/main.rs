@@ -2,6 +2,7 @@
 
 mod api;
 mod app;
+mod applog;
 mod art;
 mod auth;
 mod browsers;

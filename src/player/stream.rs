@@ -317,6 +317,7 @@ pub struct Staged {
     pub stream: Stream,
     pub duration: Duration,
     pub expires_at: u64,
+    pub head_error: Option<String>,
 }
 
 impl std::fmt::Debug for Staged {

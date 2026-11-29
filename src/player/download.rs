@@ -229,6 +229,27 @@ impl Download {
     }
 }
 
+async fn ytdlp_head(
+    resolving: &mut Resolving,
+    http: &reqwest::Client,
+) -> Result<(
+    String,
+    Vec<u8>,
+    u64,
+    Duration,
+    Option<String>,
+    Option<String>,
+)> {
+    let url = resolving.url().await?;
+    let duration = param(&url, "dur")
+        .and_then(|secs| secs.parse().ok())
+        .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+        .unwrap_or_default();
+    let size = num(&url, "clen").ok_or_else(|| eyre!("stream does not report its length"))?;
+    let (bytes, _) = get_range(http, &url, 0, pacing(size, duration).head.min(size)).await?;
+    Ok((url, bytes, size, duration, None, None))
+}
+
 /// Starts as soon as the head exists: from rustypipe when it answers, otherwise from yt-dlp. Later ranges wait for `Stream::activate`.
 pub async fn fetch(
     ytdlp: &Path,
@@ -237,9 +258,12 @@ pub async fn fetch(
     id: &str,
 ) -> Result<Staged> {
     let mut resolving = Resolving::spawn(ytdlp.to_path_buf(), id.to_owned());
-    let head = match rp {
-        Some(rp) => rustypipe_head(rp, http, id).await.ok(),
-        None => None,
+    let (head, head_error) = match rp {
+        Some(rp) => match rustypipe_head(rp, http, id).await {
+            Ok(head) => (Some(head), None),
+            Err(error) => (None, Some(error.to_string())),
+        },
+        None => (None, None),
     };
     let (url, bytes, size, duration, lmt, rp_url) = if let Some(head) = head {
         (
@@ -251,14 +275,7 @@ pub async fn fetch(
             Some(head.url),
         )
     } else {
-        let url = resolving.url().await?;
-        let duration = param(&url, "dur")
-            .and_then(|secs| secs.parse().ok())
-            .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
-            .unwrap_or_default();
-        let size = num(&url, "clen").ok_or_else(|| eyre!("stream does not report its length"))?;
-        let (bytes, _) = get_range(http, &url, 0, pacing(size, duration).head.min(size)).await?;
-        (url, bytes, size, duration, None, None)
+        ytdlp_head(&mut resolving, http).await?
     };
     let pace = pacing(size, duration);
     let index = sidx::parse(&bytes);
@@ -280,6 +297,7 @@ pub async fn fetch(
         stream: Stream::new(shared, index),
         duration,
         expires_at: num(&url, "expire").unwrap_or(0),
+        head_error,
     })
 }
 

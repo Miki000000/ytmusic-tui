@@ -39,6 +39,7 @@ pub enum PlayerEvent {
     Restarted,
     Buffering,
     SeekFailed(String),
+    Degraded(String),
     Ended,
     Failed(String),
     Unavailable(String),
@@ -67,6 +68,34 @@ impl std::fmt::Debug for Player {
     }
 }
 
+fn http_client(notes: &Events) -> reqwest::Client {
+    let built = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .build();
+    match built {
+        Ok(client) => client,
+        Err(error) => {
+            notes.send(PlayerEvent::Degraded(format!(
+                "http client without timeouts: {error}"
+            )));
+            reqwest::Client::default()
+        }
+    }
+}
+
+fn rustypipe_client(notes: &Events) -> Option<RustyPipe> {
+    match RustyPipe::builder().no_storage().build() {
+        Ok(rp) => Some(rp),
+        Err(error) => {
+            notes.send(PlayerEvent::Degraded(format!(
+                "rustypipe unavailable, using yt-dlp only: {error}"
+            )));
+            None
+        }
+    }
+}
+
 impl Player {
     /// Must be called inside a tokio runtime, since loads resolve and download on it.
     pub fn spawn(volume: u8, tap: Tap, ytdlp: PathBuf) -> (Self, UnboundedReceiver<PlayerEvent>) {
@@ -76,18 +105,16 @@ impl Player {
         let spawned = thread::Builder::new()
             .name("audio".into())
             .spawn(move || run(&command_rx, engine_events, &tap, volume));
+        let notes = Events::new(events);
         if let Err(error) = spawned {
-            Events::new(events).send(PlayerEvent::Unavailable(error.to_string()));
+            notes.send(PlayerEvent::Unavailable(error.to_string()));
         }
-        let http = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .build()
-            .unwrap_or_default();
+        let http = http_client(&notes);
+        let rp = rustypipe_client(&notes);
         let player = Self {
             commands,
             ytdlp,
-            rp: RustyPipe::builder().no_storage().build().ok(),
+            rp,
             http,
             ticket: AtomicU64::new(0),
             staging: Arc::new(Staging::new()),
@@ -294,8 +321,16 @@ impl Engine<'_> {
 
     fn start(&mut self, staged: Staged) {
         let Staged {
-            stream, duration, ..
+            stream,
+            duration,
+            head_error,
+            ..
         } = staged;
+        if let Some(reason) = head_error {
+            self.events.send(PlayerEvent::Degraded(format!(
+                "rustypipe head failed, using yt-dlp: {reason}"
+            )));
+        }
         match decode(stream.reader_from_start()) {
             Ok(source) => {
                 let player = new_player(&self.sink, self.volume);

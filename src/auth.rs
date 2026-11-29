@@ -95,10 +95,19 @@ fn has_sapisid(netscape: &str) -> bool {
         .any(|l| fields(l).get(NETSCAPE_NAME_FIELD) == Some(&"SAPISID"))
 }
 
-pub fn load() -> Option<String> {
-    std::fs::read_to_string(stored_path()?)
-        .ok()
-        .filter(|t| has_sapisid(t))
+fn read_if_present(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn load() -> Result<Option<String>> {
+    let Some(path) = stored_path() else {
+        return Ok(None);
+    };
+    Ok(read_if_present(&path)?.filter(|text| has_sapisid(text)))
 }
 
 fn store(text: &str) -> Result<()> {
@@ -127,11 +136,13 @@ fn remember(label: &str) -> Result<()> {
     write_private(&path, label)
 }
 
-fn remembered() -> Option<String> {
-    std::fs::read_to_string(source_path()?)
-        .ok()
+fn remembered() -> Result<Option<String>> {
+    let Some(path) = source_path() else {
+        return Ok(None);
+    };
+    Ok(read_if_present(&path)?
         .map(|label| label.trim().to_owned())
-        .filter(|label| !label.is_empty())
+        .filter(|label| !label.is_empty()))
 }
 
 pub async fn extract(source: CookieSource, access: KeyringAccess) -> Result<String> {
@@ -149,7 +160,7 @@ pub async fn extract(source: CookieSource, access: KeyringAccess) -> Result<Stri
 /// Re-reads the browser profile the user logged in from, because the live browser keeps rotating the session cookies.
 pub async fn refresh(api: &Api) -> Result<()> {
     let label = tokio::task::spawn_blocking(remembered)
-        .await?
+        .await??
         .ok_or_else(|| eyre!("no browser was saved at login"))?;
     let wanted = label.clone();
     let source = tokio::task::spawn_blocking(move || crate::browsers::resolve(&wanted))

@@ -114,25 +114,11 @@ impl Drop for Scratch {
     }
 }
 
-fn placeholders(count: usize) -> String {
-    vec!["?"; count].join(",")
-}
+const FIREFOX_SQL: &str = "SELECT name, value, path, expiry, isSecure, isHttpOnly FROM moz_cookies \
+     WHERE host = '.youtube.com' AND originAttributes = '' AND name IN (?,?,?,?,?)";
 
-fn firefox_sql(names: usize) -> String {
-    format!(
-        "SELECT name, value, path, expiry, isSecure, isHttpOnly FROM moz_cookies \
-         WHERE host = '{COOKIE_HOST}' AND originAttributes = '' AND name IN ({})",
-        placeholders(names)
-    )
-}
-
-fn chromium_sql(names: usize) -> String {
-    format!(
-        "SELECT name, value, path, expires_utc, is_secure, is_httponly, encrypted_value FROM cookies \
-         WHERE host_key = '{COOKIE_HOST}' AND name IN ({})",
-        placeholders(names)
-    )
-}
+const CHROMIUM_SQL: &str = "SELECT name, value, path, expires_utc, is_secure, is_httponly, encrypted_value FROM cookies \
+     WHERE host_key = '.youtube.com' AND name IN (?,?,?,?,?)";
 
 fn open_copy(path: &Path) -> Result<Connection> {
     Ok(Connection::open_with_flags(
@@ -143,18 +129,16 @@ fn open_copy(path: &Path) -> Result<Connection> {
 
 pub fn read(store: &CookieStore, access: KeyringAccess) -> Result<Vec<Cookie>> {
     match store {
-        CookieStore::Firefox { profile } => {
-            read_firefox(&profile.join("cookies.sqlite"), &YOUTUBE_MUSIC_COOKIES)
-        }
+        CookieStore::Firefox { profile } => read_firefox(&profile.join("cookies.sqlite")),
         CookieStore::Chromium { db, keyring } => read_chromium(db, *keyring, access),
     }
 }
 
-fn read_firefox(db: &Path, names: &[&str]) -> Result<Vec<Cookie>> {
+fn read_firefox(db: &Path) -> Result<Vec<Cookie>> {
     let scratch = Scratch::new()?;
     let connection = open_copy(&scratch.copy_of(db)?)?;
-    let mut statement = connection.prepare(&firefox_sql(names.len()))?;
-    let rows = statement.query_map(params_from_iter(names), |row| {
+    let mut statement = connection.prepare(FIREFOX_SQL)?;
+    let rows = statement.query_map(params_from_iter(YOUTUBE_MUSIC_COOKIES), |row| {
         let expiry: i64 = row.get("expiry")?;
         Ok(Cookie {
             name: row.get("name")?,
@@ -180,9 +164,10 @@ fn derive_key(password: &[u8]) -> [u8; CHROMIUM_KEY_LEN] {
 
 fn decrypt_with(key: &[u8; CHROMIUM_KEY_LEN], ciphertext: &[u8]) -> Result<Vec<u8>> {
     cbc::Decryptor::<Aes128>::new_from_slices(key, &CHROMIUM_IV)
-        .map_err(|error| eyre!("bad cookie key: {error}"))?
+        .wrap_err("bad cookie key")?
         .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
-        .map_err(|error| eyre!("cookie decryption failed: {error}"))
+        .ok()
+        .ok_or_else(|| eyre!("cookie decryption failed: wrong key or corrupt value"))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -281,7 +266,7 @@ fn read_chromium(db: &Path, keyring: Keyring, access: KeyringAccess) -> Result<V
             HostHash::Plain
         },
     );
-    let mut statement = connection.prepare(&chromium_sql(YOUTUBE_MUSIC_COOKIES.len()))?;
+    let mut statement = connection.prepare(CHROMIUM_SQL)?;
     let mut rows = statement.query(params_from_iter(YOUTUBE_MUSIC_COOKIES))?;
     let mut cookies = Vec::new();
     while let Some(row) = rows.next()? {
@@ -414,11 +399,12 @@ mod tests {
 
     #[test]
     fn sql_filters_host_and_names_in_the_query_itself() {
-        for sql in [firefox_sql(3), chromium_sql(3)] {
+        for sql in [FIREFOX_SQL, CHROMIUM_SQL] {
             assert!(sql.contains(COOKIE_HOST), "host filter missing in {sql}");
+            let placeholders = vec!["?"; YOUTUBE_MUSIC_COOKIES.len()].join(",");
             assert!(
-                sql.contains("name IN (?,?,?)"),
-                "name filter missing in {sql}"
+                sql.contains(&format!("name IN ({placeholders})")),
+                "one placeholder per allowlisted name missing in {sql}"
             );
         }
     }

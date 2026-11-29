@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::applog::log;
 use crate::model::{CookieSource, CookieStore, Keyring};
 
 const FIREFOX_FAMILY: [(&str, &str); 5] = [
@@ -105,9 +106,17 @@ fn parse_ini(text: &str) -> Vec<Section> {
 }
 
 fn read_ini(path: &Path) -> Vec<Section> {
-    std::fs::read_to_string(path)
-        .map(|t| parse_ini(&t))
-        .unwrap_or_default()
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_ini(&text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            log(
+                "read browser profiles",
+                &format!("{}: {error}", path.display()),
+            );
+            Vec::new()
+        }
+    }
 }
 
 fn firefox_profiles(root: &Path) -> Vec<(String, PathBuf)> {
