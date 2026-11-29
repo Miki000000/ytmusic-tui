@@ -73,6 +73,7 @@ Login reads cookies natively (no yt-dlp). Everything we touch is in one file, [`
   - `__Secure-1PSIDTS`: the session timestamp token.
 - **Host `.youtube.com` only.** The filter is in the SQL itself (`firefox_sql` / `chromium_sql`: `WHERE host = '.youtube.com' AND name IN (...)`), so other cookies are never even loaded into memory.
 - **Read once, at login.** They are stored in `~/.config/ytmusic-tui/cookies.txt` (mode 0600, directory 0700), containing only those names.
+- **Self-healing:** YouTube rotates these cookies while your browser is open, which invalidates the copy. So login also saves *which browser profile* you used (its label, e.g. `Zen · Default Profile`, in `~/.config/ytmusic-tui/source.txt`, 0600; never cookies). When the session expires, the app silently re-reads that same profile once. Chromium profiles that need your keyring are never read silently: you get the account popup instead.
 - **Sent only to YouTube Music**, through [rustypipe](https://crates.io/crates/rustypipe), to read your library. Playback never uses them.
 - **Never touched:** other sites' cookies, passwords, history, bookmarks.
 - **How:** Firefox family (Firefox, Zen, LibreWolf, Floorp, Waterfox) is read from a private copy of `cookies.sqlite` in a 0700 temp dir that is deleted afterwards. Chromium family (Chromium, Chrome, Brave, Edge, Vivaldi, Opera) decrypts the values with the browser's own storage key; for newer profiles that key sits in your keyring (KWallet or Secret Service), so expect a one-time keyring permission prompt.
@@ -84,7 +85,7 @@ Login reads cookies natively (no yt-dlp). Everything we touch is in one file, [`
 | `main`, `app` | terminal setup, event loop, key handling |
 | `api` | YouTube Music queries via [rustypipe](https://crates.io/crates/rustypipe) |
 | `auth`, `browsers` | cookie login, browser detection, credential storage |
-| `player` | native playback: yt-dlp resolves the AAC stream, an in-memory buffer fills at full speed, rodio decodes it on an audio thread |
+| `player` | native playback: rustypipe starts the stream in ~150 ms, yt-dlp supplies the rest; a ~30 s read-ahead window, sidx-indexed seeking, rodio decoding on an audio thread |
 | `art` | cover download and terminal image protocol via ratatui-image |
 | `visualizer` | FFT over the PCM the player taps, synthetic fallback |
 | `state`, `model` | view model and domain types |

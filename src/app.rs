@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use color_eyre::Result;
 use crossterm::event::{Event, EventStream};
+use crossterm::style::Print;
+use crossterm::terminal::SetTitle;
 use futures_util::StreamExt as _;
 use image::DynamicImage;
 use ratatui::DefaultTerminal;
@@ -27,6 +29,10 @@ use crate::visualizer::Visualizer;
 use crate::{art, ui};
 use ratatui::widgets::ListState;
 
+const APP_TITLE: &str = "ytmusic-tui";
+// xterm window-title stack, so the shell's own title returns on exit.
+const PUSH_TITLE: &str = "\x1b[22;0t";
+const POP_TITLE: &str = "\x1b[23;0t";
 const TICK_INTERVAL: Duration = Duration::from_millis(33);
 const LOAD_MORE_MARGIN: usize = 5;
 const BANDS: usize = 64;
@@ -42,6 +48,7 @@ enum Msg {
     PreviewCover(String, Result<DynamicImage>),
     Login(Result<()>),
     SignedOut(Result<()>),
+    Refreshed(Result<()>),
     Home(HomeLoad),
     Session(bool),
     Library {
@@ -56,6 +63,13 @@ enum Msg {
         mode: RadioMode,
         tracks: Result<Vec<Track>>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    Ready,
+    Running,
+    Spent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,7 +133,6 @@ struct App {
     tx: UnboundedSender<Msg>,
     paused: bool,
     failures: usize,
-    hover: Option<(String, Instant)>,
     covers: covers::Covers,
     origin: View,
     search_seq: u64,
@@ -128,6 +141,7 @@ struct App {
     library_pager: Option<Pager>,
     browse_seq: u64,
     quit: bool,
+    refresh: Refresh,
 }
 
 pub async fn run(ytdlp: PathBuf) -> Result<()> {
@@ -141,9 +155,46 @@ pub async fn run(ytdlp: PathBuf) -> Result<()> {
             .unwrap_or_else(|_| Picker::halfblocks())
     };
     let mut terminal = ratatui::init();
+    let pushed = push_title();
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        if pop_title().is_err() {
+            // The terminal is already unusable here, so the original title cannot be restored.
+        }
+        previous_hook(panic_info);
+    }));
     let result = event_loop(&mut terminal, picker, ytdlp).await;
+    let popped = pop_title();
     ratatui::restore();
-    result
+    pushed?;
+    result.and_then(|()| popped.map_err(Into::into))
+}
+
+fn push_title() -> std::io::Result<()> {
+    crossterm::execute!(std::io::stdout(), Print(PUSH_TITLE), SetTitle(APP_TITLE))
+}
+
+fn pop_title() -> std::io::Result<()> {
+    crossterm::execute!(std::io::stdout(), Print(POP_TITLE))
+}
+
+fn window_title(data: &Data) -> String {
+    match data.queue.current_track() {
+        Some(track) if data.playback.status != PlayStatus::Stopped => {
+            format!("♫ {} · {} — {APP_TITLE}", track.title, track.artists)
+        }
+        _ => APP_TITLE.to_owned(),
+    }
+}
+
+fn sync_title(data: &Data, shown: &mut String) -> std::io::Result<()> {
+    let title = window_title(data);
+    if title == *shown {
+        return Ok(());
+    }
+    crossterm::execute!(std::io::stdout(), SetTitle(&title))?;
+    *shown = title;
+    Ok(())
 }
 
 fn new_app(
@@ -170,7 +221,6 @@ fn new_app(
         tx,
         paused: false,
         failures: 0,
-        hover: None,
         covers: covers::Covers::default(),
         origin: View::Search,
         search_seq: 0,
@@ -179,6 +229,7 @@ fn new_app(
         library_pager: None,
         browse_seq: 0,
         quit: false,
+        refresh: Refresh::Ready,
     };
     Ok((app, rx, player_rx))
 }
@@ -190,6 +241,7 @@ async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker, ytdlp: PathB
     } else {
         app.load_home();
     }
+    let mut shown_title = String::from(APP_TITLE);
     let mut events = EventStream::new();
     let mut tick = interval(TICK_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -197,6 +249,7 @@ async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker, ytdlp: PathB
         tokio::select! {
             _ = tick.tick() => {
                 app.on_tick();
+                sync_title(&app.data, &mut shown_title)?;
                 terminal.draw(|frame| ui::draw(frame, &app.data, &mut app.view)).map(|_| ())?;
             }
             Some(event) = events.next() => {
@@ -285,7 +338,6 @@ impl App {
         {
             self.data.toast = None;
         }
-        self.prefetch_hovered();
         self.update_covers();
         self.load_more();
         let playing = self.data.playback.status == PlayStatus::Playing;
@@ -322,6 +374,7 @@ impl App {
                 ToastLevel::Error,
                 format!("Could not clear the stored session: {error}"),
             ),
+            Msg::Refreshed(result) => self.on_refreshed(result),
             Msg::Home(load) => self.on_home(load),
             Msg::Session(ok) => self.on_session(ok),
             Msg::Library {
@@ -470,6 +523,7 @@ impl App {
         self.data.home.loading = false;
         match load.listen_again {
             Ok(tracks) => self.data.home.listen_again = tracks,
+            Err(error) if api::is_auth_error(&error) => self.expire(),
             Err(error) => self.toast(ToastLevel::Error, format!("Listen again failed: {error}")),
         }
         match load.for_you {
@@ -805,6 +859,16 @@ impl App {
     }
 
     fn expire(&mut self) {
+        if self.refresh == Refresh::Ready {
+            self.refresh = Refresh::Running;
+            self.data.auth = AuthStatus::Checking;
+            let api = self.api.clone();
+            self.spawn(async move { Msg::Refreshed(auth::refresh(&api).await) });
+            return;
+        }
+        if self.refresh == Refresh::Running {
+            return;
+        }
         self.data.auth = AuthStatus::Expired;
         self.toast(
             ToastLevel::Error,
@@ -812,11 +876,37 @@ impl App {
         );
     }
 
+    fn on_refreshed(&mut self, result: Result<()>) {
+        match result {
+            Ok(()) => {
+                self.refresh = Refresh::Ready;
+                self.data.auth = AuthStatus::LoggedIn;
+                self.load_home();
+                if self.data.view == View::Library {
+                    self.load_library();
+                }
+            }
+            Err(error) => {
+                self.refresh = Refresh::Spent;
+                if error.downcast_ref::<auth::KeyringNeeded>().is_some() {
+                    self.data.auth = AuthStatus::Expired;
+                    self.open_account();
+                    self.toast(
+                        ToastLevel::Error,
+                        "Session expired: pick your browser to refresh it (needs your keyring)",
+                    );
+                } else {
+                    self.expire();
+                }
+            }
+        }
+    }
+
     fn login(&self, source: CookieSource) {
         let api = self.api.clone();
         self.spawn(async move {
             let result = async {
-                let netscape = auth::extract(source).await?;
+                let netscape = auth::extract(source, auth::KeyringAccess::Prompt).await?;
                 auth::login(&api, &netscape).await
             }
             .await;
@@ -827,6 +917,7 @@ impl App {
     fn on_login(&mut self, result: Result<()>) {
         match result {
             Ok(()) => {
+                self.refresh = Refresh::Ready;
                 self.data.account = None;
                 self.data.auth = AuthStatus::LoggedIn;
                 self.load_home();

@@ -1,134 +1,322 @@
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
-use std::process::Stdio;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use color_eyre::Result;
-use color_eyre::eyre::{bail, eyre};
-use reqwest::header::{CONTENT_RANGE, RANGE};
-use tokio::process::Command;
 use tokio::sync::Notify;
 
-const FIRST_CHUNK_BYTES: u64 = 256 * 1024;
-const EXPIRY_MARGIN_SECS: u64 = 300;
-const FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]";
+use super::sidx::{Fragment, Index};
 
-#[derive(Debug, Default)]
-struct Buf {
+const EXPIRY_MARGIN_SECS: u64 = 300;
+
+#[derive(Debug)]
+struct Extent {
+    start: u64,
     data: Vec<u8>,
-    done: bool,
-    error: Option<String>,
-    cancelled: bool,
+}
+
+impl Extent {
+    fn end(&self) -> u64 {
+        self.start + u64::try_from(self.data.len()).unwrap_or(u64::MAX)
+    }
+}
+
+/// Downloaded byte ranges of one track, kept sorted and merged.
+#[derive(Debug, Default)]
+pub struct Buf {
+    extents: Vec<Extent>,
+    pub error: Option<String>,
+    pub cancelled: bool,
+    pub playhead: u64,
+    pub want: Option<u64>,
+    generation: u64,
+    last_wake: u64,
+}
+
+impl Buf {
+    pub fn slice_at(&self, at: u64) -> Option<&[u8]> {
+        let index = self.extents.partition_point(|extent| extent.start <= at);
+        let extent = self.extents.get(index.checked_sub(1)?)?;
+        let skip = usize::try_from(at - extent.start).ok()?;
+        extent.data.get(skip..).filter(|rest| !rest.is_empty())
+    }
+
+    pub fn end_of(&self, at: u64) -> u64 {
+        self.slice_at(at).map_or(at, |rest| {
+            at + u64::try_from(rest.len()).unwrap_or_default()
+        })
+    }
+
+    pub fn insert(&mut self, start: u64, bytes: &[u8]) {
+        let end = start + u64::try_from(bytes.len()).unwrap_or_default();
+        let after = self.extents.partition_point(|extent| extent.start <= start);
+        let index = match after.checked_sub(1) {
+            Some(prev) if self.extents.get(prev).is_some_and(|e| e.end() >= start) => prev,
+            _ => {
+                self.extents.insert(
+                    after,
+                    Extent {
+                        start,
+                        data: Vec::new(),
+                    },
+                );
+                after
+            }
+        };
+        if let Some(extent) = self.extents.get_mut(index) {
+            let have = extent.end();
+            let skip = usize::try_from(have.saturating_sub(start)).unwrap_or_default();
+            if end > have
+                && let Some(fresh) = bytes.get(skip..)
+            {
+                extent.data.extend_from_slice(fresh);
+            }
+        }
+        while let Some(next) = self.extents.get(index + 1) {
+            if self
+                .extents
+                .get(index)
+                .is_none_or(|extent| next.start > extent.end())
+            {
+                break;
+            }
+            let absorbed = self.extents.remove(index + 1);
+            if let Some(extent) = self.extents.get_mut(index) {
+                let skip = usize::try_from(extent.end() - absorbed.start).unwrap_or_default();
+                if let Some(fresh) = absorbed.data.get(skip..) {
+                    extent.data.extend_from_slice(fresh);
+                }
+            }
+        }
+    }
+}
+
+pub enum Plan {
+    Stop,
+    Idle,
+    Fetch { from: u64, to: u64 },
+}
+
+impl Buf {
+    /// What the downloader should do next: serve a blocked reader first, then keep `window` bytes ahead of the playhead.
+    pub fn plan(&mut self, size: u64, chunk: u64, window: u64) -> Plan {
+        if self.cancelled || self.error.is_some() {
+            return Plan::Stop;
+        }
+        if let Some(wanted) = self.want.take()
+            && self.slice_at(wanted).is_none()
+        {
+            return Plan::Fetch {
+                from: wanted,
+                to: (wanted + chunk).min(size),
+            };
+        }
+        let from = self.end_of(self.playhead);
+        if from >= (self.playhead + window).min(size) {
+            return Plan::Idle;
+        }
+        Plan::Fetch {
+            from,
+            to: (from + chunk).min(size),
+        }
+    }
 }
 
 #[derive(Debug)]
-struct Shared {
+pub struct Shared {
     buf: Mutex<Buf>,
     changed: Condvar,
-    go: Notify,
-    size: u64,
+    pub activate: Notify,
+    pub wake: Notify,
+    pub size: u64,
+    pub chunk: u64,
+    pub window: u64,
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, Buf> {
+    pub fn new(size: u64, chunk: u64, window: u64, head: &[u8]) -> Self {
+        let mut buf = Buf::default();
+        buf.insert(0, head);
+        Self {
+            buf: Mutex::new(buf),
+            changed: Condvar::new(),
+            activate: Notify::new(),
+            wake: Notify::new(),
+            size,
+            chunk,
+            window,
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Buf> {
         self.buf.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn push(&self, bytes: &[u8]) -> bool {
-        let mut buf = self.lock();
-        if buf.cancelled {
-            return false;
-        }
-        buf.data.extend_from_slice(bytes);
-        drop(buf);
+    pub fn push(&self, start: u64, bytes: &[u8]) {
+        self.lock().insert(start, bytes);
         self.changed.notify_all();
-        true
     }
 
-    fn len(&self) -> usize {
-        self.lock().data.len()
-    }
-
-    fn finish(&self, outcome: Result<()>) {
-        let mut buf = self.lock();
-        match outcome {
-            Ok(()) => buf.done = true,
-            Err(error) => buf.error = Some(error.to_string()),
-        }
-        drop(buf);
+    pub fn fail(&self, reason: String) {
+        self.lock().error = Some(reason);
         self.changed.notify_all();
     }
 }
 
-/// Owner of one track's growing in-memory download; dropping it cancels the download.
+/// Owner of one track's downloaded ranges; dropping it cancels the download.
 #[derive(Debug)]
 pub struct Stream {
     shared: Arc<Shared>,
+    index: Option<Index>,
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
         self.shared.lock().cancelled = true;
         self.shared.changed.notify_all();
-        self.shared.go.notify_one();
+        self.shared.activate.notify_one();
+        self.shared.wake.notify_one();
     }
 }
 
 impl Stream {
-    pub fn activate(&self) {
-        self.shared.go.notify_one();
+    pub const fn new(shared: Arc<Shared>, index: Option<Index>) -> Self {
+        Self { shared, index }
     }
 
-    pub fn is_done(&self) -> bool {
-        self.shared.lock().done
+    pub fn activate(&self) {
+        self.shared.activate.notify_one();
     }
 
     pub fn error(&self) -> Option<String> {
         self.shared.lock().error.clone()
     }
 
-    pub fn size(&self) -> u64 {
-        self.shared.size
+    pub fn fragment_at(&self, time: Duration) -> Option<Fragment> {
+        self.index.as_ref()?.fragment_at(time)
     }
 
-    pub fn reader(&self) -> Reader {
+    pub fn is_buffered(&self, offset: u64) -> bool {
+        self.shared.lock().slice_at(offset).is_some()
+    }
+
+    fn reader(&self, init_len: u64, from: u64) -> Reader {
+        let mut buf = self.shared.lock();
+        buf.generation += 1;
+        buf.playhead = from;
+        buf.want = None;
         Reader {
             shared: Arc::clone(&self.shared),
+            generation: buf.generation,
             pos: 0,
+            init_len,
+            real_base: from,
+            len: if init_len == u64::MAX {
+                self.shared.size
+            } else {
+                init_len + self.shared.size.saturating_sub(from)
+            },
+        }
+    }
+
+    pub fn reader_from_start(&self) -> Reader {
+        self.reader(u64::MAX, 0)
+    }
+
+    /// Reads the init segment, then continues at `fragment`, so a decoder can start mid-track.
+    pub fn reader_from(&self, fragment: Fragment) -> Option<Reader> {
+        let init_len = self.index.as_ref()?.init_len;
+        Some(self.reader(init_len, fragment.offset))
+    }
+}
+
+/// `Read + Seek` over the downloaded ranges; reads block until the bytes arrive, so only use it off the UI and tokio threads.
+#[derive(Debug)]
+pub struct Reader {
+    shared: Arc<Shared>,
+    generation: u64,
+    pos: u64,
+    init_len: u64,
+    real_base: u64,
+    len: u64,
+}
+
+impl Reader {
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    const fn real(&self, pos: u64) -> u64 {
+        if pos < self.init_len {
+            pos
+        } else {
+            pos - self.init_len + self.real_base
         }
     }
 }
 
-// Open-ended GETs are throttled to about realtime, but ranged ones run at full speed, so the tail is one ranged request.
-async fn download_rest(http: reqwest::Client, url: String, shared: Arc<Shared>, next: u64) {
-    shared.go.notified().await;
-    let outcome = async {
-        let mut response = http
-            .get(&url)
-            .header(RANGE, format!("bytes={next}-"))
-            .send()
-            .await?
-            .error_for_status()?;
-        while let Some(chunk) = response.chunk().await? {
-            if !shared.push(&chunk) {
-                return Ok(());
+impl Read for Reader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.len || out.is_empty() {
+            return Ok(0);
+        }
+        let real = self.real(self.pos);
+        let to_boundary = self.init_len.saturating_sub(self.pos);
+        let limit = usize::try_from(to_boundary)
+            .ok()
+            .filter(|room| *room > 0)
+            .map_or(out.len(), |room| room.min(out.len()));
+        let out = out.get_mut(..limit).unwrap_or_default();
+        let mut buf = self.shared.lock();
+        loop {
+            if buf.cancelled {
+                return Err(io::Error::other("playback cancelled"));
             }
+            if let Some(mut available) = buf.slice_at(real) {
+                let copied = available.read(out)?;
+                let copied_len = u64::try_from(copied).map_err(io::Error::other)?;
+                self.pos += copied_len;
+                if self.generation == buf.generation {
+                    buf.playhead = real + copied_len;
+                    if buf.playhead >= buf.last_wake + self.shared.chunk / 2 {
+                        buf.last_wake = buf.playhead;
+                        self.shared.wake.notify_one();
+                    }
+                }
+                return Ok(copied);
+            }
+            if let Some(error) = &buf.error {
+                return Err(io::Error::other(error.clone()));
+            }
+            if self.generation == buf.generation {
+                buf.want = Some(real);
+                self.shared.wake.notify_one();
+            }
+            buf = self
+                .shared
+                .changed
+                .wait(buf)
+                .unwrap_or_else(PoisonError::into_inner);
         }
-        if u64::try_from(shared.len())? != shared.size {
-            bail!("stream ended early");
-        }
-        Ok(())
     }
-    .await;
-    shared.finish(outcome);
+}
+
+impl Seek for Reader {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let target = match to {
+            SeekFrom::Start(pos) => Some(pos),
+            SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
+            SeekFrom::End(delta) => self.len.checked_add_signed(delta),
+        };
+        self.pos = target.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(self.pos)
+    }
 }
 
 pub struct Staged {
     pub id: String,
     pub stream: Stream,
     pub duration: Duration,
-    expires_at: u64,
+    pub expires_at: u64,
 }
 
 impl std::fmt::Debug for Staged {
@@ -145,185 +333,57 @@ fn now_secs() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-fn param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
-    url.split(['?', '&'])
-        .filter_map(|pair| pair.split_once('='))
-        .find_map(|(name, value)| (name == key).then_some(value))
-}
-
 impl Staged {
     pub fn is_fresh(&self) -> bool {
         self.expires_at > now_secs() + EXPIRY_MARGIN_SECS
     }
 }
 
-async fn resolve(ytdlp: &Path, id: &str) -> Result<String> {
-    let output = Command::new(ytdlp)
-        .args(["-f", FORMAT, "-g", "--no-playlist", "--no-warnings"])
-        .arg(format!("https://music.youtube.com/watch?v={id}"))
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if let Some(url) = stdout.lines().find(|line| line.starts_with("http")) {
-        return Ok(url.to_owned());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let reason = stderr
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("no stream returned");
-    Err(eyre!("yt-dlp: {}", reason.trim()))
-}
-
-/// Resolves `id` with yt-dlp and downloads the first chunk; the rest waits for `activate`.
-pub async fn fetch(ytdlp: &Path, http: &reqwest::Client, id: &str) -> Result<Staged> {
-    let url = resolve(ytdlp, id).await?;
-    let response = http
-        .get(&url)
-        .header(RANGE, format!("bytes=0-{}", FIRST_CHUNK_BYTES - 1))
-        .send()
-        .await?
-        .error_for_status()?;
-    let size = response
-        .headers()
-        .get(CONTENT_RANGE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.rsplit('/').next())
-        .and_then(|total| total.parse::<u64>().ok())
-        .ok_or_else(|| eyre!("stream does not report its length"))?;
-    let first = response.bytes().await?;
-    let next = u64::try_from(first.len())?;
-    let shared = Arc::new(Shared {
-        buf: Mutex::new(Buf {
-            data: first.into(),
-            ..Buf::default()
-        }),
-        changed: Condvar::new(),
-        go: Notify::new(),
-        size,
-    });
-    drop(tokio::spawn(download_rest(
-        http.clone(),
-        url.clone(),
-        Arc::clone(&shared),
-        next,
-    )));
-    Ok(Staged {
-        id: id.to_owned(),
-        stream: Stream { shared },
-        duration: param(&url, "dur")
-            .and_then(|secs| secs.parse().ok())
-            .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
-            .unwrap_or_default(),
-        expires_at: param(&url, "expire")
-            .and_then(|secs| secs.parse().ok())
-            .unwrap_or(0),
-    })
-}
-
-/// `Read + Seek` over a growing buffer; reads block until the bytes arrive, so only use it off the UI and tokio threads.
-#[derive(Debug)]
-pub struct Reader {
-    shared: Arc<Shared>,
-    pos: u64,
-}
-
-impl Read for Reader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let mut buf = self.shared.lock();
-        loop {
-            if buf.cancelled {
-                return Err(io::Error::other("playback cancelled"));
-            }
-            let start = usize::try_from(self.pos).map_err(io::Error::other)?;
-            let mut available = buf.data.get(start..).unwrap_or_default();
-            let copied = available.read(out)?;
-            if copied > 0 || out.is_empty() {
-                self.pos += u64::try_from(copied).map_err(io::Error::other)?;
-                return Ok(copied);
-            }
-            if buf.done {
-                return Ok(0);
-            }
-            if let Some(error) = &buf.error {
-                return Err(io::Error::other(error.clone()));
-            }
-            buf = self
-                .shared
-                .changed
-                .wait(buf)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-}
-
-impl Seek for Reader {
-    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
-        let target = match to {
-            SeekFrom::Start(pos) => Some(pos),
-            SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
-            SeekFrom::End(delta) => self.shared.size.checked_add_signed(delta),
-        };
-        self.pos = target.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        Ok(self.pos)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{Read as _, Seek as _, SeekFrom};
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::Arc;
 
-    use tokio::sync::Notify;
+    use super::{Shared, Stream};
 
-    use super::{Buf, Reader, Shared, Stream, param};
-
-    fn stream(size: u64) -> Stream {
-        Stream {
-            shared: Arc::new(Shared {
-                buf: Mutex::new(Buf::default()),
-                changed: Condvar::new(),
-                go: Notify::new(),
-                size,
-            }),
-        }
+    fn stream(size: u64, head: &[u8]) -> Stream {
+        Stream::new(Arc::new(Shared::new(size, 4, 8, head)), None)
     }
 
     #[test]
-    fn reader_blocks_until_bytes_arrive() {
-        let stream = stream(6);
+    fn ranges_merge_and_answer_reads() {
+        let stream = stream(10, b"abc");
+        stream.shared.push(6, b"ghi");
+        stream.shared.push(3, b"def");
+        let buf = stream.shared.lock();
+        assert_eq!(buf.slice_at(0), Some(b"abcdefghi".as_slice()));
+        assert_eq!(buf.end_of(2), 9);
+        assert_eq!(buf.end_of(9), 9);
+    }
+
+    #[test]
+    fn reader_blocks_until_bytes_arrive_and_asks_for_them() {
+        let stream = stream(6, b"abc");
         let shared = Arc::clone(&stream.shared);
-        let mut reader: Reader = stream.reader();
+        let mut reader = stream.reader_from_start();
         let writer = std::thread::spawn(move || {
-            assert!(shared.push(b"abc"));
-            assert!(shared.push(b"def"));
-            shared.finish(Ok(()));
+            while shared.lock().want.is_none() {
+                std::thread::yield_now();
+            }
+            shared.push(3, b"def");
         });
         let mut all = Vec::new();
         assert!(reader.read_to_end(&mut all).is_ok());
         assert!(writer.join().is_ok());
         assert_eq!(all, b"abcdef");
         assert_eq!(reader.seek(SeekFrom::End(-2)).unwrap_or_default(), 4);
-        let mut tail = [0_u8; 2];
-        assert!(reader.read_exact(&mut tail).is_ok());
-        assert_eq!(&tail, b"ef");
-    }
-
-    #[test]
-    fn reads_url_params() {
-        let url = "https://x/videoplayback?expire=1234&dur=226.413&c=VISIONOS";
-        assert_eq!(param(url, "expire"), Some("1234"));
-        assert_eq!(param(url, "dur"), Some("226.413"));
-        assert_eq!(param(url, "n"), None);
     }
 
     #[test]
     fn dropping_the_stream_unblocks_readers() {
-        let stream = stream(10);
-        let mut reader = stream.reader();
+        let stream = stream(10, b"ab");
+        let mut reader = stream.reader_from_start();
+        assert!(reader.read(&mut [0_u8; 2]).is_ok());
         drop(stream);
         assert!(reader.read(&mut [0_u8; 4]).is_err());
     }

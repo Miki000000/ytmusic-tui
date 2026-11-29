@@ -511,7 +511,9 @@ fn track_table(
     marks: &Marks<'_>,
 ) {
     let artist = area.width >= ARTIST_COLUMN_MIN_WIDTH;
-    let album = area.width >= ALBUM_COLUMN_MIN_WIDTH;
+    let album =
+        area.width >= ALBUM_COLUMN_MIN_WIDTH && tracks.iter().any(|track| track.album.is_some());
+    let has_time = tracks.iter().any(|track| track.duration.is_some());
     let mut cols = vec![("", Constraint::Length(3)), ("Title", Constraint::Fill(4))];
     if artist {
         cols.push(("Artist", Constraint::Fill(3)));
@@ -519,7 +521,9 @@ fn track_table(
     if album {
         cols.push(("Album", Constraint::Fill(3)));
     }
-    cols.push(("Time", Constraint::Length(6)));
+    if has_time {
+        cols.push(("Time", Constraint::Length(6)));
+    }
     let vis = Visible::new(area, list, tracks.len());
     let rows = vis.slice(tracks).map(|(i, track)| {
         let now = (marks.current)(i, track);
@@ -540,8 +544,10 @@ fn track_table(
             let name = track.album.clone().unwrap_or_default();
             cells.push(Cell::from(Span::styled(name, dim())));
         }
-        let time = track.duration.map(theme::fmt_time).unwrap_or_default();
-        cells.push(Cell::from(Line::styled(time, dim()).right_aligned()));
+        if has_time {
+            let time = track.duration.map(theme::fmt_time).unwrap_or_default();
+            cells.push(Cell::from(Line::styled(time, dim()).right_aligned()));
+        }
         Row::new(cells)
     });
     draw_table(frame, area, &vis, &cols, rows.collect());

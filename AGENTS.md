@@ -43,7 +43,7 @@ nix develop -c cargo deny check
 | `src/ytdlp.rs` | finds yt-dlp (PATH, then `~/.local/share/ytmusic-tui/bin`) or downloads the checksummed official build after asking, before the TUI starts |
 | `src/auth.rs` | cookie login/logout, validation, 0600 credential storage in `~/.config/ytmusic-tui`, `login`/`logout` CLI |
 | `src/browsers.rs` | detects installed browsers (Firefox family incl. Zen/LibreWolf/Floorp, Chromium family) for cookie import |
-| `src/player.rs` (+ `src/player/stream.rs`) | native playback: yt-dlp resolves the AAC stream, a tokio task fills an in-memory buffer with ranged requests, rodio decodes and plays it on a dedicated audio thread |
+| `src/player.rs` (+ `src/player/stream.rs`) | native playback: rustypipe gives an instant head (its URLs stop serving past ~1 MB without a PO token), yt-dlp supplies the byte-identical rest; a tokio task keeps a ~30 s read-ahead window of ranged requests and seeks restart the decoder at a `sidx` fragment, rodio decodes and plays it on a dedicated audio thread |
 | `src/art.rs` | cover download and `ratatui-image` protocol setup |
 | `src/model.rs` | domain types (tracks, albums, artists, playlists, `LibrarySection`) |
 | `src/state.rs` | view model: `Data` (written only by app) + `ViewState` (list selection, scroll, images) |

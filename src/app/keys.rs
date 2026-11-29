@@ -246,7 +246,7 @@ impl App {
         queue.reset_history();
     }
 
-    fn open_account(&mut self) {
+    pub(super) fn open_account(&mut self) {
         self.view.account_list = ListState::default().with_selected(Some(0));
         self.data.account = Some(AccountPopup {
             busy: false,

@@ -41,6 +41,23 @@ type KeyringReader = fn(Keyring) -> Result<String>;
 
 const KWALLET_DEFAULT_WALLET: &str = "kdewallet";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyringAccess {
+    Prompt,
+    Silent,
+}
+
+#[derive(Debug)]
+pub struct KeyringNeeded;
+
+impl std::fmt::Display for KeyringNeeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the browser's cookies are locked behind your keyring")
+    }
+}
+
+impl std::error::Error for KeyringNeeded {}
+
 pub struct Cookie {
     pub name: String,
     pub value: String,
@@ -124,12 +141,12 @@ fn open_copy(path: &Path) -> Result<Connection> {
     )?)
 }
 
-pub fn read(store: &CookieStore) -> Result<Vec<Cookie>> {
+pub fn read(store: &CookieStore, access: KeyringAccess) -> Result<Vec<Cookie>> {
     match store {
         CookieStore::Firefox { profile } => {
             read_firefox(&profile.join("cookies.sqlite"), &YOUTUBE_MUSIC_COOKIES)
         }
-        CookieStore::Chromium { db, keyring } => read_chromium(db, *keyring),
+        CookieStore::Chromium { db, keyring } => read_chromium(db, *keyring, access),
     }
 }
 
@@ -178,15 +195,17 @@ struct Decryptor {
     v10: [u8; CHROMIUM_KEY_LEN],
     v11: Option<[u8; CHROMIUM_KEY_LEN]>,
     keyring: Keyring,
+    access: KeyringAccess,
     host_hash: HostHash,
 }
 
 impl Decryptor {
-    fn new(keyring: Keyring, host_hash: HostHash) -> Self {
+    fn new(keyring: Keyring, access: KeyringAccess, host_hash: HostHash) -> Self {
         Self {
             v10: derive_key(CHROMIUM_V10_PASSWORD),
             v11: None,
             keyring,
+            access,
             host_hash,
         }
     }
@@ -211,6 +230,9 @@ impl Decryptor {
     fn v11_key(&mut self) -> Result<[u8; CHROMIUM_KEY_LEN]> {
         if let Some(key) = self.v11 {
             return Ok(key);
+        }
+        if self.access == KeyringAccess::Silent {
+            return Err(KeyringNeeded.into());
         }
         let key = derive_key(keyring_password(self.keyring)?.as_bytes());
         self.v11 = Some(key);
@@ -240,7 +262,7 @@ fn chromium_cookie(row: &Row<'_>, decryptor: &mut Decryptor) -> Result<Cookie> {
     })
 }
 
-fn read_chromium(db: &Path, keyring: Keyring) -> Result<Vec<Cookie>> {
+fn read_chromium(db: &Path, keyring: Keyring, access: KeyringAccess) -> Result<Vec<Cookie>> {
     let scratch = Scratch::new()?;
     let connection = open_copy(&scratch.copy_of(db)?)?;
     let version: i64 = connection
@@ -252,6 +274,7 @@ fn read_chromium(db: &Path, keyring: Keyring) -> Result<Vec<Cookie>> {
         .unwrap_or(0);
     let mut decryptor = Decryptor::new(
         keyring,
+        access,
         if version >= CHROMIUM_HASH_PREFIX_SINCE {
             HostHash::Prefixed
         } else {
@@ -342,7 +365,7 @@ mod tests {
     #[test]
     fn v10_blob_decrypts_with_the_peanuts_key() {
         let blob = encrypt(b"v10", &derive_key(b"peanuts"), b"secret-value");
-        let mut decryptor = Decryptor::new(keyring(), HostHash::Plain);
+        let mut decryptor = Decryptor::new(keyring(), KeyringAccess::Prompt, HostHash::Plain);
         assert_eq!(
             decryptor.decrypt(&blob).ok().as_deref(),
             Some("secret-value")
@@ -353,7 +376,7 @@ mod tests {
     fn host_hash_prefix_is_stripped_for_new_databases() {
         let plain = [&[0_u8; CHROMIUM_HASH_PREFIX_LEN][..], b"value"].concat();
         let blob = encrypt(b"v10", &derive_key(b"peanuts"), &plain);
-        let mut decryptor = Decryptor::new(keyring(), HostHash::Prefixed);
+        let mut decryptor = Decryptor::new(keyring(), KeyringAccess::Prompt, HostHash::Prefixed);
         assert_eq!(decryptor.decrypt(&blob).ok().as_deref(), Some("value"));
     }
 
@@ -361,7 +384,7 @@ mod tests {
     fn v11_blob_uses_the_keyring_password_key() {
         let key = derive_key(b"from-keyring");
         let blob = encrypt(b"v11", &key, b"keyring-value");
-        let mut decryptor = Decryptor::new(keyring(), HostHash::Plain);
+        let mut decryptor = Decryptor::new(keyring(), KeyringAccess::Prompt, HostHash::Plain);
         decryptor.v11 = Some(key);
         assert_eq!(
             decryptor.decrypt(&blob).ok().as_deref(),
@@ -370,8 +393,19 @@ mod tests {
     }
 
     #[test]
+    fn silent_access_never_reaches_the_keyring() {
+        let blob = encrypt(b"v11", &derive_key(b"from-keyring"), b"value");
+        let mut decryptor = Decryptor::new(keyring(), KeyringAccess::Silent, HostHash::Plain);
+        let error = decryptor.decrypt(&blob).err();
+        assert!(
+            error.is_some_and(|error| error.downcast_ref::<KeyringNeeded>().is_some()),
+            "v11 without permission must report KeyringNeeded"
+        );
+    }
+
+    #[test]
     fn unknown_prefix_is_rejected() {
-        let mut decryptor = Decryptor::new(keyring(), HostHash::Plain);
+        let mut decryptor = Decryptor::new(keyring(), KeyringAccess::Prompt, HostHash::Plain);
         assert!(
             decryptor.decrypt(b"v99xxxx").is_err(),
             "v99 is not supported"

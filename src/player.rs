@@ -1,3 +1,5 @@
+mod download;
+mod sidx;
 mod staging;
 mod stream;
 
@@ -7,16 +9,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use color_eyre::Report;
-use color_eyre::eyre::WrapErr as _;
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink};
+use color_eyre::eyre::{WrapErr as _, eyre};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Source as _};
+use rustypipe::client::RustyPipe;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use self::staging::Staging;
-use self::stream::{Staged, Stream};
+use self::stream::{Reader, Staged, Stream};
 use crate::visualizer::Tap;
 
 const TICK: Duration = Duration::from_millis(100);
@@ -24,6 +27,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const VOLUME_MAX: f32 = 100.0;
 const VOLUME_CURVE: i32 = 3;
+const SEEK_SETTLE: Duration = Duration::from_millis(150);
 const END_MARGIN: Duration = Duration::from_secs(1);
 const CODEC_HINT: &str = "m4a";
 
@@ -51,6 +55,7 @@ enum Command {
 pub struct Player {
     commands: Sender<Command>,
     ytdlp: PathBuf,
+    rp: Option<RustyPipe>,
     http: reqwest::Client,
     ticket: AtomicU64,
     staging: Arc<Staging>,
@@ -82,6 +87,7 @@ impl Player {
         let player = Self {
             commands,
             ytdlp,
+            rp: RustyPipe::builder().no_storage().build().ok(),
             http,
             ticket: AtomicU64::new(0),
             staging: Arc::new(Staging::new()),
@@ -103,8 +109,9 @@ impl Player {
         self.reset();
         let ticket = self.ticket.load(Ordering::SeqCst);
         let cached = self.staging.take(id);
-        let (ytdlp, http, commands, id) = (
+        let (ytdlp, rp, http, commands, id) = (
             self.ytdlp.clone(),
+            self.rp.clone(),
             self.http.clone(),
             self.commands.clone(),
             id.to_owned(),
@@ -112,7 +119,7 @@ impl Player {
         drop(tokio::spawn(async move {
             let loaded = match cached {
                 Some(staged) => Ok(staged),
-                None => stream::fetch(&ytdlp, &http, &id).await,
+                None => download::fetch(&ytdlp, rp.as_ref(), &http, &id).await,
             };
             if let Ok(staged) = &loaded {
                 staged.stream.activate();
@@ -127,8 +134,9 @@ impl Player {
         let Some(permits) = self.staging.begin(id) else {
             return;
         };
-        let (ytdlp, http, staging, id) = (
+        let (ytdlp, rp, http, staging, id) = (
             self.ytdlp.clone(),
+            self.rp.clone(),
             self.http.clone(),
             Arc::clone(&self.staging),
             id.to_owned(),
@@ -136,7 +144,7 @@ impl Player {
         drop(tokio::spawn(async move {
             let staged = async {
                 let _permit = permits.acquire().await?;
-                stream::fetch(&ytdlp, &http, &id).await
+                download::fetch(&ytdlp, rp.as_ref(), &http, &id).await
             }
             .await
             .ok();
@@ -165,17 +173,11 @@ fn gain(volume: u8) -> f32 {
     (f32::from(volume) / VOLUME_MAX).powi(VOLUME_CURVE)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Streaming,
-    Seekable,
-}
-
-fn decode(stream: &Stream, mode: Mode) -> color_eyre::Result<Decoder<stream::Reader>> {
+fn decode(reader: Reader) -> color_eyre::Result<Decoder<Reader>> {
     Decoder::builder()
-        .with_data(stream.reader())
-        .with_byte_len(stream.size())
-        .with_seekable(mode == Mode::Seekable)
+        .with_byte_len(reader.len())
+        .with_data(reader)
+        .with_seekable(false)
         .with_hint(CODEC_HINT)
         .build()
         .wrap_err("cannot decode the audio stream")
@@ -206,8 +208,13 @@ struct Current {
     player: rodio::Player,
     duration: Duration,
     announced: bool,
-    seekable: bool,
-    pending: Option<Duration>,
+    base: Duration,
+}
+
+impl Current {
+    fn position(&self) -> Duration {
+        self.base + self.player.get_pos()
+    }
 }
 
 struct Engine<'a> {
@@ -217,6 +224,7 @@ struct Engine<'a> {
     volume: u8,
     expected: u64,
     current: Option<Current>,
+    seek_to: Option<(Duration, Instant)>,
 }
 
 fn run(commands: &Receiver<Command>, events: Events, tap: &Tap, volume: u8) {
@@ -237,13 +245,20 @@ fn run(commands: &Receiver<Command>, events: Events, tap: &Tap, volume: u8) {
         volume,
         expected: 0,
         current: None,
+        seek_to: None,
     };
     while !engine.events.closed.get() {
         match commands.recv_timeout(TICK) {
-            Ok(command) => engine.handle(command),
+            Ok(command) => {
+                engine.handle(command);
+                while let Ok(queued) = commands.try_recv() {
+                    engine.handle(queued);
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
+        engine.apply_seek();
         engine.tick();
     }
 }
@@ -258,6 +273,7 @@ impl Engine<'_> {
         match command {
             Command::Reset(ticket) => {
                 self.expected = ticket;
+                self.seek_to = None;
                 self.drop_current();
             }
             Command::Loaded(ticket, _) if ticket != self.expected => {}
@@ -276,19 +292,13 @@ impl Engine<'_> {
         }
     }
 
-    fn new_player(&self) -> rodio::Player {
-        let player = rodio::Player::connect_new(self.sink.mixer());
-        player.set_volume(gain(self.volume));
-        player
-    }
-
     fn start(&mut self, staged: Staged) {
         let Staged {
             stream, duration, ..
         } = staged;
-        match decode(&stream, Mode::Streaming) {
+        match decode(stream.reader_from_start()) {
             Ok(source) => {
-                let player = self.new_player();
+                let player = new_player(&self.sink, self.volume);
                 player.append(self.tap.wrap(source));
                 if !duration.is_zero() {
                     self.events.send(PlayerEvent::Length(duration));
@@ -298,8 +308,7 @@ impl Engine<'_> {
                     player,
                     duration,
                     announced: false,
-                    seekable: false,
-                    pending: None,
+                    base: Duration::ZERO,
                 });
             }
             Err(error) => self.events.send(PlayerEvent::Failed(error.to_string())),
@@ -320,10 +329,12 @@ impl Engine<'_> {
     }
 
     fn seek(&mut self, secs: i32) {
-        let Some(current) = &mut self.current else {
+        let Some(current) = &self.current else {
             return;
         };
-        let from = current.pending.unwrap_or_else(|| current.player.get_pos());
+        let from = self
+            .seek_to
+            .map_or_else(|| current.position(), |(pending, _)| pending);
         let delta = Duration::from_secs(u64::from(secs.unsigned_abs()));
         let mut target = if secs >= 0 {
             from.saturating_add(delta)
@@ -333,37 +344,46 @@ impl Engine<'_> {
         if !current.duration.is_zero() {
             target = target.min(current.duration.saturating_sub(END_MARGIN));
         }
-        if current.seekable {
-            match current.player.try_seek(target) {
-                Ok(()) => self.events.send(PlayerEvent::Position(target)),
-                Err(error) => self.events.send(PlayerEvent::SeekFailed(error.to_string())),
-            }
-        } else {
-            let first = current.pending.is_none();
-            current.pending = Some(target);
-            if first {
-                self.events.send(PlayerEvent::Buffering);
-            }
+        self.seek_to = Some((target, Instant::now()));
+        self.events.send(PlayerEvent::Position(target));
+    }
+
+    fn apply_seek(&mut self) {
+        let Some((target, _)) = self.seek_to.filter(|(_, at)| at.elapsed() >= SEEK_SETTLE) else {
+            return;
+        };
+        self.seek_to = None;
+        if let Err(error) = self.restart_at(target) {
+            self.events.send(PlayerEvent::SeekFailed(error.to_string()));
         }
     }
 
-    // A fresh seekable decoder, because the streaming one cannot seek; it exists only once every byte has arrived.
-    fn reseek(&mut self, target: Duration) -> color_eyre::Result<()> {
+    // The decoder restarts at the fragment holding `target` and discards the lead-in, because a streaming decoder cannot seek and only the fragment needs to be downloaded.
+    fn restart_at(&mut self, target: Duration) -> color_eyre::Result<()> {
         let Some(current) = &mut self.current else {
             return Ok(());
         };
-        current.pending = None;
-        let source = decode(&current.stream, Mode::Seekable)?;
-        let player = rodio::Player::connect_new(self.sink.mixer());
-        player.set_volume(gain(self.volume));
-        player.pause();
-        player.append(self.tap.wrap(source));
-        player.try_seek(target)?;
-        if !current.player.is_paused() {
-            player.play();
+        let fragment = current
+            .stream
+            .fragment_at(target)
+            .ok_or_else(|| eyre!("stream has no seek index"))?;
+        let reader = current
+            .stream
+            .reader_from(fragment)
+            .ok_or_else(|| eyre!("stream has no seek index"))?;
+        if !current.stream.is_buffered(fragment.offset) {
+            self.events.send(PlayerEvent::Buffering);
         }
+        let was_paused = current.player.is_paused();
+        current.player.pause();
+        let source = decode(reader)?.skip_duration(target.saturating_sub(fragment.start));
+        let player = new_player(&self.sink, self.volume);
+        if was_paused {
+            player.pause();
+        }
+        player.append(self.tap.wrap(source));
         current.player = player;
-        current.seekable = true;
+        current.base = target;
         self.events.send(PlayerEvent::Position(target));
         Ok(())
     }
@@ -372,18 +392,11 @@ impl Engine<'_> {
         let Some(current) = &mut self.current else {
             return;
         };
-        if let Some(target) = current.pending.filter(|_| current.stream.is_done()) {
-            if let Err(error) = self.reseek(target) {
-                self.events.send(PlayerEvent::SeekFailed(error.to_string()));
-            }
+        if self.seek_to.is_some() {
             return;
         }
-        if let (Some(_), Some(reason)) = (current.pending, current.stream.error()) {
-            current.pending = None;
-            self.events.send(PlayerEvent::SeekFailed(reason));
-        }
-        let position = current.player.get_pos();
-        if !current.announced && !position.is_zero() {
+        let position = current.position();
+        if !current.announced && !current.player.get_pos().is_zero() {
             current.announced = true;
             self.events.send(PlayerEvent::Restarted);
         }
@@ -399,6 +412,12 @@ impl Engine<'_> {
             self.events.send(PlayerEvent::Position(position));
         }
     }
+}
+
+fn new_player(sink: &MixerDeviceSink, volume: u8) -> rodio::Player {
+    let player = rodio::Player::connect_new(sink.mixer());
+    player.set_volume(gain(volume));
+    player
 }
 
 #[cfg(test)]

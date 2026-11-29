@@ -142,6 +142,13 @@ fn listen_again_tracks(home: &Value) -> Vec<Track> {
         .unwrap_or_default()
 }
 
+fn full_listen_again_tracks(page: &Value) -> Vec<Track> {
+    page.pointer(HOME_SECTIONS)
+        .and_then(|sections| sections.get(0)?.pointer("/gridRenderer/items")?.as_array())
+        .map(|items| items.iter().filter_map(shelf_track).collect())
+        .unwrap_or_default()
+}
+
 #[derive(Debug)]
 pub enum Pager {
     Songs(Paginator<TrackItem>),
@@ -316,7 +323,7 @@ impl Api {
         Ok(Some(query.music_lyrics(id).await?.body))
     }
 
-    pub async fn listen_again(&self) -> Result<Vec<Track>> {
+    async fn browse_raw(&self, browse_id: &str) -> Result<Value> {
         let raw = self
             .rp
             .query()
@@ -324,10 +331,21 @@ impl Api {
             .raw(
                 ClientType::DesktopMusic,
                 "browse",
-                &json!({ "browseId": HOME_BROWSE_ID }),
+                &json!({ "browseId": browse_id }),
             )
             .await?;
-        Ok(listen_again_tracks(&serde_json::from_str(&raw)?))
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// The shelf's own "more" page has every item; the home shelf is the fallback when it is unavailable.
+    pub async fn listen_again(&self) -> Result<Vec<Track>> {
+        if let Ok(page) = self.browse_raw(LISTEN_AGAIN_BROWSE_ID).await {
+            let tracks = full_listen_again_tracks(&page);
+            if !tracks.is_empty() {
+                return Ok(tracks);
+            }
+        }
+        Ok(listen_again_tracks(&self.browse_raw(HOME_BROWSE_ID).await?))
     }
 
     pub async fn recommended(&self, personal: bool) -> Result<(&'static str, Vec<Track>)> {

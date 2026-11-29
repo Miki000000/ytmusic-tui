@@ -7,6 +7,7 @@ use color_eyre::eyre::{bail, eyre};
 mod browser_cookies;
 
 use browser_cookies::{COOKIE_HOST, YOUTUBE_MUSIC_COOKIES};
+pub use browser_cookies::{KeyringAccess, KeyringNeeded};
 
 use crate::api::Api;
 use crate::model::CookieSource;
@@ -17,6 +18,10 @@ const NETSCAPE_HEADER: &str = "# Netscape HTTP Cookie File\n";
 
 fn stored_path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("ytmusic-tui").join("cookies.txt"))
+}
+
+fn source_path() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("ytmusic-tui").join("source.txt"))
 }
 
 fn write_private(path: &Path, text: &str) -> Result<()> {
@@ -103,24 +108,55 @@ fn store(text: &str) -> Result<()> {
     )
 }
 
-pub fn forget() -> Result<()> {
-    let Some(path) = stored_path() else {
-        return Ok(());
-    };
+fn remove_if_present(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         Ok(()) | Err(_) => Ok(()),
     }
 }
 
-pub async fn extract(source: CookieSource) -> Result<String> {
+pub fn forget() -> Result<()> {
+    let cookies = stored_path().map(|path| remove_if_present(&path));
+    let source = source_path().map(|path| remove_if_present(&path));
+    cookies.unwrap_or(Ok(()))?;
+    source.unwrap_or(Ok(()))
+}
+
+fn remember(label: &str) -> Result<()> {
+    let path = source_path().ok_or_else(|| eyre!("no config directory"))?;
+    write_private(&path, label)
+}
+
+fn remembered() -> Option<String> {
+    std::fs::read_to_string(source_path()?)
+        .ok()
+        .map(|label| label.trim().to_owned())
+        .filter(|label| !label.is_empty())
+}
+
+pub async fn extract(source: CookieSource, access: KeyringAccess) -> Result<String> {
     let label = source.label.clone();
     let cookies =
-        tokio::task::spawn_blocking(move || browser_cookies::read(&source.store)).await??;
+        tokio::task::spawn_blocking(move || browser_cookies::read(&source.store, access)).await??;
     if cookies.is_empty() {
         bail!("{label}: no signed-in YouTube session found");
     }
+    let saved = label.clone();
+    tokio::task::spawn_blocking(move || remember(&saved)).await??;
     Ok(to_netscape(&cookies))
+}
+
+/// Re-reads the browser profile the user logged in from, because the live browser keeps rotating the session cookies.
+pub async fn refresh(api: &Api) -> Result<()> {
+    let label = tokio::task::spawn_blocking(remembered)
+        .await?
+        .ok_or_else(|| eyre!("no browser was saved at login"))?;
+    let wanted = label.clone();
+    let source = tokio::task::spawn_blocking(move || crate::browsers::resolve(&wanted))
+        .await?
+        .ok_or_else(|| eyre!("the browser profile `{label}` is gone"))?;
+    let netscape = extract(source, KeyringAccess::Silent).await?;
+    login(api, &netscape).await
 }
 
 pub async fn login(api: &Api, netscape: &str) -> Result<()> {
@@ -151,7 +187,7 @@ pub async fn cli(args: &[String]) -> Result<bool> {
                         tokio::task::spawn_blocking(move || crate::browsers::resolve(&name))
                             .await?
                             .ok_or_else(|| eyre!("no browser profile named `{browser}` found"))?;
-                    extract(source).await?
+                    extract(source, KeyringAccess::Prompt).await?
                 }
                 (Some("--cookies"), Some(file)) => {
                     let file = file.clone();
