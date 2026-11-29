@@ -29,7 +29,6 @@ pub struct SearchState {
     pub kind: SearchKind,
     pub query: String,
     pub results: Option<SearchResults>,
-    pub list: ListState,
     pub loading: bool,
 }
 
@@ -37,7 +36,6 @@ pub struct SearchState {
 pub struct Recommended {
     pub label: String,
     pub tracks: Vec<Track>,
-    pub list: ListState,
     pub loading: bool,
 }
 
@@ -47,7 +45,6 @@ pub struct BrowseState {
     pub subtitle: String,
     pub cover_url: Option<String>,
     pub tracks: Vec<Track>,
-    pub list: ListState,
     pub loading: bool,
 }
 
@@ -55,7 +52,6 @@ pub struct BrowseState {
 pub struct LibraryState {
     pub section: LibrarySection,
     pub items: Option<SearchResults>,
-    pub list: ListState,
     pub loading: bool,
 }
 
@@ -70,7 +66,6 @@ pub enum AuthStatus {
 
 #[derive(Debug, Default)]
 pub struct AccountPopup {
-    pub list: ListState,
     pub busy: bool,
     pub sources: Vec<CookieSource>,
 }
@@ -93,7 +88,6 @@ pub enum Advance {
 pub struct QueueState {
     pub tracks: Vec<Track>,
     pub current: Option<usize>,
-    pub list: ListState,
     pub shuffle: bool,
     pub repeat: Repeat,
     pub autoplay: bool,
@@ -259,7 +253,6 @@ impl Default for Playback {
 pub struct LyricsState {
     pub track_id: Option<String>,
     pub text: Option<String>,
-    pub scroll: u16,
     pub loading: bool,
 }
 
@@ -280,11 +273,23 @@ pub struct Preview {
     pub key: String,
     pub title: String,
     pub subtitle: String,
-    pub cover: Option<StatefulProtocol>,
 }
 
 #[derive(Default)]
-pub struct State {
+pub struct ViewState {
+    pub search_list: ListState,
+    pub recommended_list: ListState,
+    pub browse_list: ListState,
+    pub library_list: ListState,
+    pub queue_list: ListState,
+    pub account_list: ListState,
+    pub lyrics_scroll: u16,
+    pub cover: Option<StatefulProtocol>,
+    pub preview_cover: Option<StatefulProtocol>,
+}
+
+#[derive(Default)]
+pub struct Data {
     pub view: View,
     pub search: SearchState,
     pub browse: BrowseState,
@@ -295,7 +300,6 @@ pub struct State {
     pub recommended: Recommended,
     pub auth: AuthStatus,
     pub account: Option<AccountPopup>,
-    pub cover: Option<StatefulProtocol>,
     pub preview: Option<Preview>,
     pub spectrum: Vec<f32>,
     pub spectrum_live: bool,
@@ -304,10 +308,10 @@ pub struct State {
     pub tick: u64,
 }
 
-impl std::fmt::Debug for State {
+impl std::fmt::Debug for Data {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("State")
+            .debug_struct("Data")
             .field("view", &self.view)
             .field("search", &self.search)
             .field("queue", &self.queue)

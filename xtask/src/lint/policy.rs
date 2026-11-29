@@ -12,12 +12,10 @@ const AUTH: &str = "src/auth.rs";
 const PLAYBACK: [&str; 2] = ["src/player.rs", "src/app/prefetch.rs"];
 /// Every path a rule is scoped to; the lint refuses to run if one matches no file, since a
 /// rename would otherwise switch the rule off without a trace.
-pub const SCOPED_PATHS: [&str; 7] = [
+pub const SCOPED_PATHS: [&str; 5] = [
     AUTH,
     "src/player.rs",
     "src/app/prefetch.rs",
-    "src/ui.rs",
-    "src/ui/",
     DATA_FILES[0],
     DATA_FILES[1],
 ];
@@ -50,9 +48,6 @@ pub fn check(cx: &mut Cx<'_>, path: &Path, root: &SyntaxNode, uses: &Uses, proje
         in_ui || in_app || path == Path::new("src/state.rs") || path == Path::new("src/main.rs");
     if path.starts_with("src") && !owner {
         state_boundary(cx, root, uses, project);
-    }
-    if in_ui {
-        super::ui_state::check(cx, root, uses, project);
     }
     if DATA_FILES.iter().any(|scoped| path == Path::new(scoped)) {
         data_interior_mutability(cx, path, root, project);

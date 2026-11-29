@@ -16,9 +16,12 @@ use crate::api::{self, Api};
 use crate::auth;
 use crate::model::{Collection, LibrarySection, SearchResults, Track};
 use crate::player::{Player, PlayerEvent};
-use crate::state::{Advance, AuthStatus, PlayStatus, Preview, State, Toast, ToastLevel, View};
+use crate::state::{
+    Advance, AuthStatus, Data, PlayStatus, Preview, Toast, ToastLevel, View, ViewState,
+};
 use crate::visualizer::Visualizer;
 use crate::{art, ui};
+use ratatui::widgets::ListState;
 
 const PREVIEW_CACHE: usize = 32;
 const TICK_INTERVAL: Duration = Duration::from_millis(33);
@@ -95,7 +98,8 @@ enum Source {
 }
 
 struct App {
-    state: State,
+    data: Data,
+    view: ViewState,
     api: Api,
     http: reqwest::Client,
     picker: Picker,
@@ -135,15 +139,15 @@ fn new_app(
     picker: Picker,
 ) -> Result<(App, UnboundedReceiver<Msg>, UnboundedReceiver<PlayerEvent>)> {
     let (tx, rx) = unbounded_channel();
-    let mut state = State {
+    let mut data = Data {
         spectrum: vec![0.0; BANDS],
-        ..State::default()
+        ..Data::default()
     };
-    state.queue.autoplay = true;
-    let (player, player_rx) = match Player::spawn(state.playback.volume) {
+    data.queue.autoplay = true;
+    let (player, player_rx) = match Player::spawn(data.playback.volume) {
         Ok((player, events)) => (Some(player), events),
         Err(error) => {
-            state.toast = Some(Toast {
+            data.toast = Some(Toast {
                 text: format!("mpv unavailable: {error}"),
                 level: ToastLevel::Error,
                 since: Instant::now(),
@@ -152,7 +156,8 @@ fn new_app(
         }
     };
     let app = App {
-        state,
+        data,
+        view: ViewState::default(),
         api: Api::new()?,
         http: reqwest::Client::new(),
         picker,
@@ -188,7 +193,7 @@ async fn event_loop(terminal: &mut DefaultTerminal, picker: Picker) -> Result<()
         tokio::select! {
             _ = tick.tick() => {
                 app.on_tick();
-                terminal.draw(|frame| ui::draw(frame, &mut app.state)).map(|_| ())?;
+                terminal.draw(|frame| ui::draw(frame, &app.data, &mut app.view)).map(|_| ())?;
             }
             Some(event) = events.next() => {
                 if let Event::Key(key) = event? {
@@ -222,7 +227,7 @@ impl App {
     }
 
     fn toast(&mut self, level: ToastLevel, text: impl Into<String>) {
-        self.state.toast = Some(Toast {
+        self.data.toast = Some(Toast {
             text: text.into(),
             level,
             since: Instant::now(),
@@ -230,41 +235,41 @@ impl App {
     }
 
     fn on_tick(&mut self) {
-        self.state.tick = self.state.tick.wrapping_add(1);
+        self.data.tick = self.data.tick.wrapping_add(1);
         if self
-            .state
+            .data
             .toast
             .as_ref()
             .is_some_and(|t| t.since.elapsed() > TOAST_TTL)
         {
-            self.state.toast = None;
+            self.data.toast = None;
         }
         self.prefetch_hovered();
         self.update_preview();
-        let playing = self.state.playback.status == PlayStatus::Playing;
-        self.viz.fill(&mut self.state.spectrum, playing);
-        self.state.spectrum_live = self.viz.is_live();
+        let playing = self.data.playback.status == PlayStatus::Playing;
+        self.viz.fill(&mut self.data.spectrum, playing);
+        self.data.spectrum_live = self.viz.is_live();
     }
 
     fn on_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Search(seq, result) if seq == self.search_seq => self.on_search(result),
             Msg::Browse(seq, result) if seq == self.browse_seq => self.on_browse(result),
-            Msg::Lyrics(id, result) if self.state.lyrics.track_id.as_deref() == Some(&id) => {
-                self.state.lyrics.loading = false;
+            Msg::Lyrics(id, result) if self.data.lyrics.track_id.as_deref() == Some(&id) => {
+                self.data.lyrics.loading = false;
                 match result {
-                    Ok(text) => self.state.lyrics.text = text,
+                    Ok(text) => self.data.lyrics.text = text,
                     Err(error) => self.toast(ToastLevel::Error, format!("Lyrics failed: {error}")),
                 }
             }
             Msg::Cover(id, Ok(img))
                 if self
-                    .state
+                    .data
                     .queue
                     .current_track()
                     .is_some_and(|track| track.id == id) =>
             {
-                self.state.cover = Some(self.picker.new_resize_protocol(img));
+                self.view.cover = Some(self.picker.new_resize_protocol(img));
             }
             Msg::PreviewCover(key, Ok(img)) => self.on_preview_cover(key, img),
             Msg::Login(result) => self.on_login(result),
@@ -275,7 +280,7 @@ impl App {
                 section,
                 result,
                 expired,
-            } if section == self.state.library.section => self.on_library(result, expired),
+            } if section == self.data.library.section => self.on_library(result, expired),
             Msg::Radio { seed, mode, tracks } => self.on_radio(seed, mode, tracks),
             Msg::Search(..)
             | Msg::Browse(..)
@@ -287,26 +292,25 @@ impl App {
     }
 
     fn on_search(&mut self, result: Result<SearchResults, String>) {
-        self.state.search.loading = false;
+        self.data.search.loading = false;
         match result {
             Ok(results) => {
-                self.state
-                    .search
-                    .list
+                self.view
+                    .search_list
                     .select((!results.is_empty()).then_some(0));
-                self.state.search.results = Some(results);
+                self.data.search.results = Some(results);
             }
             Err(error) => self.toast(ToastLevel::Error, format!("Search failed: {error}")),
         }
     }
 
     fn on_browse(&mut self, result: Result<Collection, String>) {
-        self.state.browse.loading = false;
+        self.data.browse.loading = false;
         match result {
             Ok(collection) => {
-                let browse = &mut self.state.browse;
-                browse
-                    .list
+                let browse = &mut self.data.browse;
+                self.view
+                    .browse_list
                     .select((!collection.tracks.is_empty()).then_some(0));
                 (
                     browse.title,
@@ -325,8 +329,8 @@ impl App {
     }
 
     fn on_preview_cover(&mut self, key: String, img: DynamicImage) {
-        if let Some(preview) = self.state.preview.as_mut().filter(|p| p.key == key) {
-            preview.cover = Some(self.picker.new_resize_protocol(img.clone()));
+        if self.data.preview.as_ref().is_some_and(|p| p.key == key) {
+            self.view.preview_cover = Some(self.picker.new_resize_protocol(img.clone()));
         }
         self.preview_cache.retain(|(cached, _)| *cached != key);
         if self.preview_cache.len() >= PREVIEW_CACHE {
@@ -336,11 +340,13 @@ impl App {
     }
 
     fn on_recommended(&mut self, result: Result<(String, Vec<Track>), String>) {
-        let recommended = &mut self.state.recommended;
+        let recommended = &mut self.data.recommended;
         recommended.loading = false;
         match result {
             Ok((label, tracks)) => {
-                recommended.list.select((!tracks.is_empty()).then_some(0));
+                self.view
+                    .recommended_list
+                    .select((!tracks.is_empty()).then_some(0));
                 (recommended.label, recommended.tracks) = (label, tracks);
             }
             Err(error) => self.toast(
@@ -361,7 +367,7 @@ impl App {
                 return;
             }
         };
-        let queue = &mut self.state.queue;
+        let queue = &mut self.data.queue;
         let start = if mode == RadioMode::Replace {
             queue.tracks = vec![seed];
             0
@@ -385,7 +391,7 @@ impl App {
     }
 
     fn on_player(&mut self, event: PlayerEvent) {
-        let pb = &mut self.state.playback;
+        let pb = &mut self.data.playback;
         match event {
             PlayerEvent::Position(position) if pb.status != PlayStatus::Loading => {
                 pb.position = position;
@@ -428,13 +434,13 @@ impl App {
             }
         }
         let title = self
-            .state
+            .data
             .queue
             .current_track()
             .map_or_else(|| "track".to_owned(), |track| track.title.clone());
         self.toast(ToastLevel::Error, format!("Can't play {title}: {reason}"));
         self.failures += 1;
-        if self.failures > self.state.queue.tracks.len() {
+        if self.failures > self.data.queue.tracks.len() {
             self.stop();
         } else {
             self.advance(Advance::Manual);
@@ -442,7 +448,7 @@ impl App {
     }
 
     fn search(&mut self) {
-        let search = &mut self.state.search;
+        let search = &mut self.data.search;
         let query = search.input.trim().to_owned();
         search.editing = false;
         if query.is_empty() {
@@ -468,16 +474,17 @@ impl App {
     }
 
     fn open(&mut self, source: Source, id: String, title: String) {
-        self.state.browse = crate::state::BrowseState {
+        self.view.browse_list = ListState::default();
+        self.data.browse = crate::state::BrowseState {
             title,
             loading: true,
             ..Default::default()
         };
-        self.origin = self.state.view;
-        self.state.view = View::Browse;
+        self.origin = self.data.view;
+        self.data.view = View::Browse;
         self.browse_seq += 1;
         let (seq, api) = (self.browse_seq, self.api.clone());
-        let authenticated = self.state.auth == AuthStatus::LoggedIn;
+        let authenticated = self.data.auth == AuthStatus::LoggedIn;
         self.spawn(async move {
             let result = match source {
                 Source::Album => api.album(&id).await,
@@ -495,7 +502,7 @@ impl App {
                 format!("Starting radio from {}", seed.title),
             );
         } else {
-            self.state.playback.status = PlayStatus::Loading;
+            self.data.playback.status = PlayStatus::Loading;
         }
         let api = self.api.clone();
         self.spawn(async move {
@@ -505,7 +512,7 @@ impl App {
     }
 
     fn play_index(&mut self, i: usize) {
-        let Some(track) = self.state.queue.tracks.get(i).cloned() else {
+        let Some(track) = self.data.queue.tracks.get(i).cloned() else {
             return;
         };
         let Some(player) = &self.player else {
@@ -516,13 +523,13 @@ impl App {
         player.load(&track.id, stream.as_deref());
         self.direct = stream.map(|_| track.id.clone());
         self.paused = false;
-        self.state.queue.set_current(i);
-        self.state.queue.list.select(Some(i));
-        let pb = &mut self.state.playback;
+        self.data.queue.set_current(i);
+        self.view.queue_list.select(Some(i));
+        let pb = &mut self.data.playback;
         pb.status = PlayStatus::Loading;
         pb.position = Duration::ZERO;
         pb.duration = track.duration.unwrap_or_default();
-        self.state.cover = None;
+        self.view.cover = None;
         self.load_extras(&track);
     }
 
@@ -539,10 +546,10 @@ impl App {
 
     fn prefetch_next(&mut self) {
         let next = self
-            .state
+            .data
             .queue
             .peek_next()
-            .and_then(|i| self.state.queue.tracks.get(i))
+            .and_then(|i| self.data.queue.tracks.get(i))
             .map(|t| t.id.clone());
         if let Some(id) = next {
             self.prefetch(&id);
@@ -563,14 +570,15 @@ impl App {
     }
 
     fn update_preview(&mut self) {
-        let playing = self.state.queue.current_track().map(|t| t.id.clone());
+        let playing = self.data.queue.current_track().map(|t| t.id.clone());
         let Some(item) = self.hovered().filter(|h| Some(&h.key) != playing.as_ref()) else {
-            self.state.preview = None;
+            self.data.preview = None;
+            self.view.preview_cover = None;
             self.preview_hover = None;
             return;
         };
         if self
-            .state
+            .data
             .preview
             .as_ref()
             .is_some_and(|p| p.key == item.key)
@@ -602,17 +610,18 @@ impl App {
                 Msg::PreviewCover(key, result)
             });
         }
-        self.state.preview = Some(Preview {
+        self.data.preview = Some(Preview {
             key: item.key,
             title: item.title,
             subtitle: item.subtitle,
-            cover: cached,
         });
+        self.view.preview_cover = cached;
     }
 
     fn load_extras(&mut self, track: &Track) {
-        if self.state.lyrics.track_id.as_deref() != Some(&track.id) {
-            self.state.lyrics = crate::state::LyricsState {
+        if self.data.lyrics.track_id.as_deref() != Some(&track.id) {
+            self.view.lyrics_scroll = 0;
+            self.data.lyrics = crate::state::LyricsState {
                 track_id: Some(track.id.clone()),
                 loading: true,
                 ..Default::default()
@@ -633,13 +642,13 @@ impl App {
     }
 
     fn advance(&mut self, advance: Advance) {
-        if let Some(i) = self.state.queue.next(advance) {
+        if let Some(i) = self.data.queue.next(advance) {
             self.play_index(i);
         } else if let Some(seed) = self
-            .state
+            .data
             .queue
             .autoplay
-            .then(|| self.state.queue.current_track().cloned())
+            .then(|| self.data.queue.current_track().cloned())
             .flatten()
         {
             self.start_radio(seed, RadioMode::Append);
@@ -649,11 +658,11 @@ impl App {
     }
 
     fn previous(&mut self) {
-        if self.state.playback.position > RESTART_THRESHOLD {
-            if let Some(i) = self.state.queue.current {
+        if self.data.playback.position > RESTART_THRESHOLD {
+            if let Some(i) = self.data.queue.current {
                 self.play_index(i);
             }
-        } else if let Some(i) = self.state.queue.prev() {
+        } else if let Some(i) = self.data.queue.prev() {
             self.play_index(i);
         }
     }
@@ -662,15 +671,15 @@ impl App {
         if let Some(player) = &self.player {
             player.stop();
         }
-        let pb = &mut self.state.playback;
+        let pb = &mut self.data.playback;
         pb.status = PlayStatus::Stopped;
         pb.position = Duration::ZERO;
     }
 
     fn toggle_pause(&mut self) {
-        match (self.state.playback.status, &self.player) {
+        match (self.data.playback.status, &self.player) {
             (PlayStatus::Stopped, _) => {
-                let i = self.state.queue.current.unwrap_or(0);
+                let i = self.data.queue.current.unwrap_or(0);
                 self.play_index(i);
             }
             (_, Some(player)) => player.toggle_pause(),
@@ -679,7 +688,7 @@ impl App {
     }
 
     fn start_session(&mut self, cookies: String) {
-        self.state.auth = AuthStatus::Checking;
+        self.data.auth = AuthStatus::Checking;
         let api = self.api.clone();
         self.spawn(async move { Msg::Session(api.authenticate(&cookies).await.is_ok()) });
     }
@@ -690,15 +699,15 @@ impl App {
             self.load_recommended();
             return;
         }
-        self.state.auth = AuthStatus::LoggedIn;
+        self.data.auth = AuthStatus::LoggedIn;
         self.load_recommended();
-        if self.state.view == View::Library {
+        if self.data.view == View::Library {
             self.load_library();
         }
     }
 
     fn expire(&mut self) {
-        self.state.auth = AuthStatus::Expired;
+        self.data.auth = AuthStatus::Expired;
         self.toast(
             ToastLevel::Error,
             "Session expired, press L to sign in again",
@@ -720,17 +729,17 @@ impl App {
     fn on_login(&mut self, result: Result<(), String>) {
         match result {
             Ok(()) => {
-                self.state.account = None;
-                self.state.auth = AuthStatus::LoggedIn;
+                self.data.account = None;
+                self.data.auth = AuthStatus::LoggedIn;
                 self.load_recommended();
                 self.toast(ToastLevel::Info, "Signed in");
-                self.state.library.items = None;
-                if self.state.view == View::Library {
+                self.data.library.items = None;
+                if self.data.view == View::Library {
                     self.load_library();
                 }
             }
             Err(error) => {
-                if let Some(popup) = &mut self.state.account {
+                if let Some(popup) = &mut self.data.account {
                     popup.busy = false;
                 }
                 self.toast(ToastLevel::Error, format!("Login failed: {error}"));
@@ -742,16 +751,17 @@ impl App {
         let api = self.api.clone();
         drop(tokio::spawn(async move { api.deauthenticate().await }));
         auth::forget();
-        self.state.account = None;
-        self.state.auth = AuthStatus::LoggedOut;
+        self.data.account = None;
+        self.data.auth = AuthStatus::LoggedOut;
         self.load_recommended();
-        self.state.library = crate::state::LibraryState::default();
+        self.data.library = crate::state::LibraryState::default();
+        self.view.library_list = ListState::default();
         self.toast(ToastLevel::Info, "Signed out");
     }
 
     fn load_recommended(&mut self) {
-        self.state.recommended.loading = true;
-        let (api, personal) = (self.api.clone(), self.state.auth == AuthStatus::LoggedIn);
+        self.data.recommended.loading = true;
+        let (api, personal) = (self.api.clone(), self.data.auth == AuthStatus::LoggedIn);
         self.spawn(async move {
             let result = api.recommended(personal).await;
             Msg::Recommended(
@@ -763,10 +773,10 @@ impl App {
     }
 
     fn load_library(&mut self) {
-        let library = &mut self.state.library;
+        let library = &mut self.data.library;
         library.items = None;
-        library.list.select(None);
-        if self.state.auth != AuthStatus::LoggedIn {
+        self.view.library_list.select(None);
+        if self.data.auth != AuthStatus::LoggedIn {
             library.loading = false;
             return;
         }
@@ -784,11 +794,13 @@ impl App {
     }
 
     fn on_library(&mut self, result: Result<SearchResults, String>, expired: bool) {
-        let library = &mut self.state.library;
+        let library = &mut self.data.library;
         library.loading = false;
         match result {
             Ok(items) => {
-                library.list.select((!items.is_empty()).then_some(0));
+                self.view
+                    .library_list
+                    .select((!items.is_empty()).then_some(0));
                 library.items = Some(items);
             }
             Err(_) if expired => self.expire(),

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
-use ra_ap_syntax::ast::{self, AstNode as _, HasName as _, SelfParamKind};
+use ra_ap_syntax::ast::{self, AstNode as _, HasName as _};
 use ra_ap_syntax::{SyntaxKind, SyntaxNode};
 
 use super::blocking;
@@ -12,7 +12,7 @@ use super::paths::{Uses, segments};
 
 /// The view-model type the UI reads; everything reachable from it must be free of interior
 /// mutability, since the UI's read-only access is what keeps it from writing.
-pub const DATA_ROOT: &str = "State";
+pub const DATA_ROOT: &str = "Data";
 pub const DATA_FILES: [&str; 2] = ["src/state.rs", "src/model.rs"];
 
 #[derive(Debug, Clone, Copy)]
@@ -24,8 +24,6 @@ pub struct SourceFileRef<'a> {
 #[derive(Debug, Default)]
 pub struct Project {
     pub state_structs: BTreeSet<String>,
-    /// A name taking `&mut self` under any type counts as a write, since receivers are untyped.
-    pub read_methods: BTreeSet<String>,
     /// Types of `DATA_FILES` reachable from `DATA_ROOT` through field types.
     pub data_types: BTreeSet<String>,
     crates: BTreeMap<String, CrateFacts>,
@@ -197,7 +195,6 @@ impl Project {
             state_structs: text_of("src/state.rs")
                 .map(|state| struct_names(&super::parse(state)))
                 .unwrap_or_default(),
-            read_methods: read_methods(&data_roots),
             data_types: reachable_types(&data_roots),
             crates: BTreeMap::new(),
         };
@@ -249,29 +246,6 @@ fn module_of(path: &str) -> Vec<String> {
 
 fn struct_names(root: &SyntaxNode) -> BTreeSet<String> {
     names_of(root.descendants().filter_map(ast::Struct::cast)).collect()
-}
-
-fn read_methods(roots: &[SyntaxNode]) -> BTreeSet<String> {
-    let (mut reads, mut writes) = (BTreeSet::new(), BTreeSet::new());
-    for function in roots
-        .iter()
-        .flat_map(SyntaxNode::descendants)
-        .filter_map(ast::Fn::cast)
-    {
-        let (Some(name), Some(receiver)) = (
-            function.name(),
-            function.param_list().and_then(|params| params.self_param()),
-        ) else {
-            continue;
-        };
-        let target = if receiver.kind() == SelfParamKind::MutRef {
-            &mut writes
-        } else {
-            &mut reads
-        };
-        target.extend([name.text().to_owned()]);
-    }
-    reads.difference(&writes).cloned().collect()
 }
 
 /// Breadth-first from `DATA_ROOT` over the type names used in each type's fields.

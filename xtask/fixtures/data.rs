@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::model::Track;
 
-pub struct State {
+pub struct Data {
     pub queue: QueueState,
     pub tick: std::cell::Cell<u64>, //~ data-interior-mutability
     pub cover: Option<StatefulProtocol>,
@@ -16,7 +16,7 @@ pub struct QueueState {
     pub cache: Arc<Mutex<Vec<u8>>>, //~ data-interior-mutability
 }
 
-/// Not reachable from `State`, so the app may keep a lock here.
+/// Not reachable from `Data`, so the app may keep a lock here.
 pub struct Worker {
     pub jobs: Mutex<Vec<u8>>,
 }

@@ -5,7 +5,7 @@ use ratatui::symbols::Marker;
 use ratatui::widgets::canvas::{Canvas, Line};
 
 use super::theme::{self, BASE, Rgb, SPECTRUM};
-use crate::state::State;
+use crate::state::Data;
 
 const BLOCKS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 const WAVE_ROWS: u16 = 3;
@@ -43,7 +43,7 @@ fn band_peak(spectrum: &[f32], i: usize, count: usize) -> f32 {
         .map_or(0.0, |band| band.iter().copied().fold(0.0, f32::max))
 }
 
-pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &State) {
+pub fn draw(frame: &mut Frame<'_>, area: Rect, data: &Data) {
     if area.is_empty() {
         return;
     }
@@ -57,12 +57,12 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &State) {
     };
     let up_h = (area.height - wave_h).div_ceil(2);
     let down_h = area.height - wave_h - up_h;
-    bars(frame, area, [up_h, wave_h, down_h], &state.spectrum);
+    bars(frame, area, [up_h, wave_h, down_h], &data.spectrum);
     if wave_h > 0 {
         let wave = Rect::new(area.x, area.y + up_h, area.width, wave_h);
-        wave_band(frame, wave, state);
+        wave_band(frame, wave, data);
     }
-    if !state.spectrum_live && area.width > SIMULATED_MIN_WIDTH {
+    if !data.spectrum_live && area.width > SIMULATED_MIN_WIDTH {
         let label = "◌ simulated";
         let x = area.right().saturating_sub(SIMULATED_INSET);
         frame
@@ -133,15 +133,15 @@ fn paint(cell: &mut ratatui::buffer::Cell, fill: u16, half: Half, color: Rgb) {
     clippy::suboptimal_flops,
     reason = "cosmetic curve, fused multiply-add buys nothing"
 )]
-fn wave_band(frame: &mut Frame<'_>, area: Rect, state: &State) {
+fn wave_band(frame: &mut Frame<'_>, area: Rect, data: &Data) {
     let width = f64::from(area.width);
-    let energy = if state.spectrum.is_empty() {
+    let energy = if data.spectrum.is_empty() {
         0.0
     } else {
-        state.spectrum.iter().sum::<f32>() / to_f32(state.spectrum.len())
+        data.spectrum.iter().sum::<f32>() / to_f32(data.spectrum.len())
     };
     let amp = AMP_FLOOR + AMP_RANGE * f64::from((energy * ENERGY_GAIN).min(1.0));
-    let phase = f64::from(u32::try_from(state.tick % PHASE_PERIOD).unwrap_or(0)) * PHASE_SPEED;
+    let phase = f64::from(u32::try_from(data.tick % PHASE_PERIOD).unwrap_or(0)) * PHASE_SPEED;
     let steps = area.width.saturating_mul(2).max(1);
     let y = |x: f64| {
         amp * (PRIMARY_MIX * (x * PRIMARY_FREQ + phase).sin()

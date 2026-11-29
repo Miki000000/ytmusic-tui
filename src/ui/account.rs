@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph, Wrap
 use super::theme::{
     self, BASE, GREEN, MAUVE, PEACH, PINK, RED, SKY, SUBTEXT, SURFACE, TEXT, YELLOW, bold, dim, fg,
 };
-use crate::state::{AccountPopup, AuthStatus, State};
+use crate::state::{AccountPopup, AuthStatus, Data, ViewState};
 
 const NOTE: &str = "Uses your browser's YouTube Music session (yt-dlp). Make sure you're signed in at music.youtube.com";
 
@@ -28,10 +28,10 @@ const NOTE_WIDE_MIN_WIDTH: u16 = 60;
 const NOTE_NARROW_HEIGHT: u16 = 3;
 const CHROME_HEIGHT: u16 = 7;
 
-pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
-    let auth = state.auth;
-    let tick = state.tick;
-    let Some(acc) = state.account.as_ref() else {
+pub fn draw(frame: &mut Frame<'_>, area: Rect, data: &Data, view: &mut ViewState) {
+    let auth = data.auth;
+    let tick = data.tick;
+    let Some(acc) = data.account.as_ref() else {
         return;
     };
     let logged_in = auth == AuthStatus::LoggedIn;
@@ -72,7 +72,7 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
         AuthStatus::LoggedOut => Line::styled("○ Not signed in", dim()),
     };
     frame.render_widget(Paragraph::new(status_line), status);
-    option_rows(frame, body, state, auth == AuthStatus::LoggedIn);
+    option_rows(frame, body, data, view, auth == AuthStatus::LoggedIn);
     frame.render_widget(
         Paragraph::new(NOTE)
             .style(fg(SUBTEXT))
@@ -81,15 +81,21 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
     );
 }
 
-fn option_rows(frame: &mut Frame<'_>, body: Rect, state: &mut State, logged_in: bool) {
-    let tick = state.tick;
-    let Some(acc) = state.account.as_ref() else {
+fn option_rows(
+    frame: &mut Frame<'_>,
+    body: Rect,
+    data: &Data,
+    view: &mut ViewState,
+    logged_in: bool,
+) {
+    let tick = data.tick;
+    let Some(acc) = data.account.as_ref() else {
         return;
     };
     let hint_h = u16::from(acc.sources.is_empty()) * 2;
     if acc.busy {
-        let name = acc
-            .list
+        let name = view
+            .account_list
             .selected()
             .and_then(|i| acc.sources.get(i))
             .map_or("browser", |src| src.label.as_str());
@@ -111,11 +117,7 @@ fn option_rows(frame: &mut Frame<'_>, body: Rect, state: &mut State, logged_in: 
             hint,
         );
     }
-    let list = source_list(acc, logged_in);
-    let Some(list_state) = state.account.as_mut().map(|a| &mut a.list) else {
-        return;
-    };
-    frame.render_stateful_widget(list, body, list_state);
+    frame.render_stateful_widget(source_list(acc, logged_in), body, &mut view.account_list);
 }
 
 fn source_list(acc: &AccountPopup, logged_in: bool) -> List<'static> {

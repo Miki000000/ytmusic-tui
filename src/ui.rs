@@ -13,7 +13,7 @@ use self::theme::{
     ACCENT, BASE, GREEN, MAUVE, OVERLAY, PEACH, PINK, RED, SKY, SUBTEXT, SURFACE, TEXT, YELLOW,
     bold, dim, fg,
 };
-use crate::state::{AuthStatus, PlayStatus, State, ToastLevel, View};
+use crate::state::{AuthStatus, Data, PlayStatus, ToastLevel, View, ViewState};
 
 const MIN_WIDTH: u16 = 40;
 const MIN_HEIGHT: u16 = 10;
@@ -33,7 +33,7 @@ const TOAST_PADDING: usize = 4;
 const TOAST_BOTTOM_MARGIN: u16 = 6;
 const TOAST_HEIGHT: u16 = 3;
 
-pub fn draw(frame: &mut Frame<'_>, state: &mut State) {
+pub fn draw(frame: &mut Frame<'_>, data: &Data, view: &mut ViewState) {
     let area = frame.area();
     frame.render_widget(
         Block::new().style(ratatui::style::Style::new().bg(theme::color(BASE))),
@@ -63,25 +63,25 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut State) {
     ])
     .areas(area.inner(Margin::new(1, 0)));
 
-    header_bar(frame, header, state);
+    header_bar(frame, header, data);
     if main.width >= CARD_MIN_MAIN_WIDTH {
         let [list, card] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(CARD_WIDTH)]).areas(main);
-        lists::draw(frame, list, state);
-        player::card(frame, card, state);
+        lists::draw(frame, list, data, view);
+        player::card(frame, card, data, view);
     } else {
-        lists::draw(frame, main, state);
+        lists::draw(frame, main, data, view);
     }
-    viz::draw(frame, viz, state);
-    player::bar(frame, footer, state);
-    toast(frame, area, state);
-    if state.show_help {
+    viz::draw(frame, viz, data);
+    player::bar(frame, footer, data);
+    toast(frame, area, data);
+    if data.show_help {
         help(frame, area);
     }
-    account::draw(frame, area, state);
+    account::draw(frame, area, data, view);
 }
 
-fn header_bar(frame: &mut Frame<'_>, area: Rect, state: &State) {
+fn header_bar(frame: &mut Frame<'_>, area: Rect, data: &Data) {
     let mut spans = vec![Span::raw(" ♫ ")];
     spans.extend(theme::gradient_spans("ytmusic", &ACCENT));
     spans.push(Span::raw("   "));
@@ -94,10 +94,10 @@ fn header_bar(frame: &mut Frame<'_>, area: Rect, state: &State) {
     ];
     let shown = tabs
         .iter()
-        .chain(browse.iter().filter(|_| state.view == View::Browse));
+        .chain(browse.iter().filter(|_| data.view == View::Browse));
     for (view, label, key) in shown {
         let text = format!(" {label} {key}").trim_end().to_owned() + " ";
-        spans.push(if *view == state.view {
+        spans.push(if *view == data.view {
             Span::styled(text, bold(BASE).bg(theme::color(MAUVE)))
         } else {
             Span::styled(text, fg(SUBTEXT))
@@ -108,13 +108,13 @@ fn header_bar(frame: &mut Frame<'_>, area: Rect, state: &State) {
 
     let mut right = Vec::new();
     let roomy = area.width >= ROOMY_WIDTH;
-    if roomy && state.playback.status == PlayStatus::Playing {
+    if roomy && data.playback.status == PlayStatus::Playing {
         let bars: String = (0..EQ_BARS)
-            .map(|i| theme::cycle(&theme::EQ, state.tick + i * 2, theme::EQ_TICKS_PER_FRAME))
+            .map(|i| theme::cycle(&theme::EQ, data.tick + i * 2, theme::EQ_TICKS_PER_FRAME))
             .collect();
         right.push(Span::styled(format!("{bars}  "), fg(GREEN)));
     }
-    right.push(account_status(state));
+    right.push(account_status(data));
     right.push(Span::styled(if roomy { "  ? help " } else { " " }, dim()));
     let right = Line::from(right);
     let width = u16::try_from(right.width()).unwrap_or(u16::MAX);
@@ -123,20 +123,19 @@ fn header_bar(frame: &mut Frame<'_>, area: Rect, state: &State) {
     frame.render_widget(Paragraph::new(right), right_area);
 }
 
-fn account_status(state: &State) -> Span<'static> {
-    match state.auth {
+fn account_status(data: &Data) -> Span<'static> {
+    match data.auth {
         AuthStatus::LoggedIn => Span::styled("● signed in", fg(GREEN)),
         AuthStatus::LoggedOut => Span::styled("○ guest", dim()),
-        AuthStatus::Checking => Span::styled(
-            format!("{} checking", theme::spinner(state.tick)),
-            fg(PEACH),
-        ),
+        AuthStatus::Checking => {
+            Span::styled(format!("{} checking", theme::spinner(data.tick)), fg(PEACH))
+        }
         AuthStatus::Expired => Span::styled("! session expired", bold(YELLOW)),
     }
 }
 
-fn toast(frame: &mut Frame<'_>, area: Rect, state: &State) {
-    let Some(note) = &state.toast else { return };
+fn toast(frame: &mut Frame<'_>, area: Rect, data: &Data) {
+    let Some(note) = &data.toast else { return };
     let age = note.since.elapsed();
     if age >= theme::TOAST_TTL {
         return;

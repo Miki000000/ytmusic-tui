@@ -12,7 +12,7 @@ use super::theme::{
     dim, fg,
 };
 use super::{Border, pane};
-use crate::state::{PlayStatus, Repeat, State};
+use crate::state::{Data, PlayStatus, Repeat, ViewState};
 
 const SELECTED_MIN_HEIGHT: u16 = 19;
 const SELECTED_MIN_WIDTH: u16 = 24;
@@ -27,9 +27,9 @@ const VOLUME_MAX: u8 = 100;
 const TITLE_MIN_WIDTH: u16 = 90;
 const TITLE_PADDING: u16 = 3;
 
-pub fn card(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
-    let playing = state.queue.current.is_some();
-    let previewing = state.preview.is_some();
+pub fn card(frame: &mut Frame<'_>, area: Rect, data: &Data, view: &mut ViewState) {
+    let playing = data.queue.current.is_some();
+    let previewing = data.preview.is_some();
     let title = if playing || !previewing {
         "Now Playing"
     } else {
@@ -56,21 +56,16 @@ pub fn card(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
             side * 2,
             side,
         );
-        let tick = state.tick;
+        let tick = data.tick;
         if playing {
-            cover_or_placeholder(frame, rect, state.cover.as_mut(), tick);
+            cover_or_placeholder(frame, rect, view.cover.as_mut(), tick);
         } else {
-            let cover = state
-                .preview
-                .as_mut()
-                .map(|p| &mut p.cover)
-                .and_then(Option::as_mut);
-            cover_or_placeholder(frame, rect, cover, tick);
+            cover_or_placeholder(frame, rect, view.preview_cover.as_mut(), tick);
         }
     }
-    details(frame, text, state);
+    details(frame, text, data);
     if show_selected {
-        selected_block(frame, selected, state);
+        selected_block(frame, selected, data, view);
     }
 }
 
@@ -86,7 +81,7 @@ fn cover_or_placeholder(
     }
 }
 
-fn selected_block(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
+fn selected_block(frame: &mut Frame<'_>, area: Rect, data: &Data, view: &mut ViewState) {
     let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     frame.render_widget(Paragraph::new(Line::styled("Selected", dim())), head);
     let [cover, _, text] = Layout::horizontal([
@@ -95,15 +90,10 @@ fn selected_block(frame: &mut Frame<'_>, area: Rect, state: &mut State) {
         Constraint::Min(0),
     ])
     .areas(body);
-    let tick = state.tick;
-    let image = state
-        .preview
-        .as_mut()
-        .map(|p| &mut p.cover)
-        .and_then(Option::as_mut);
-    cover_or_placeholder(frame, cover, image, tick);
+    let tick = data.tick;
+    cover_or_placeholder(frame, cover, view.preview_cover.as_mut(), tick);
     let width = usize::from(text.width);
-    let lines = state
+    let lines = data
         .preview
         .as_ref()
         .map_or_else(Vec::new, |p| title_lines(&p.title, &p.subtitle, width));
@@ -149,10 +139,10 @@ fn title_lines<'a>(title: &str, sub: &str, width: usize) -> Vec<Line<'a>> {
     lines
 }
 
-fn details(frame: &mut Frame<'_>, area: Rect, state: &State) {
+fn details(frame: &mut Frame<'_>, area: Rect, data: &Data) {
     let width = usize::from(area.width);
     let idle = || {
-        state.preview.as_ref().map_or_else(
+        data.preview.as_ref().map_or_else(
             || {
                 vec![
                     Line::styled("Nothing playing", bold(SUBTEXT)),
@@ -162,47 +152,47 @@ fn details(frame: &mut Frame<'_>, area: Rect, state: &State) {
             |p| title_lines(&p.title, &p.subtitle, width),
         )
     };
-    let lines = state.queue.current_track().map_or_else(idle, |track| {
+    let lines = data.queue.current_track().map_or_else(idle, |track| {
         let mut lines = title_lines(&track.title, &track.artists, width);
         let album = track.album.as_deref().unwrap_or_default();
         lines.push(Line::styled(theme::ellipsize(album, width), dim()));
-        lines.push(status_line(state));
+        lines.push(status_line(data));
         lines
     });
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), area);
 }
 
-fn status_line(state: &State) -> Line<'static> {
-    match state.playback.status {
+fn status_line(data: &Data) -> Line<'static> {
+    match data.playback.status {
         PlayStatus::Playing => Line::styled(
             format!(
                 "{} playing",
-                theme::cycle(&theme::EQ, state.tick, theme::EQ_TICKS_PER_FRAME)
+                theme::cycle(&theme::EQ, data.tick, theme::EQ_TICKS_PER_FRAME)
             ),
             fg(GREEN),
         ),
         PlayStatus::Paused => Line::styled("⏸ paused", fg(YELLOW)),
         PlayStatus::Loading => Line::styled(
-            format!("{} buffering", theme::spinner(state.tick)),
+            format!("{} buffering", theme::spinner(data.tick)),
             fg(PEACH),
         ),
         PlayStatus::Stopped => Line::styled("■ stopped", dim()),
     }
 }
 
-pub fn bar(frame: &mut Frame<'_>, area: Rect, state: &State) {
+pub fn bar(frame: &mut Frame<'_>, area: Rect, data: &Data) {
     let [top, bottom] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
-    progress(frame, top, state);
-    controls(frame, bottom, state);
+    progress(frame, top, data);
+    controls(frame, bottom, data);
 }
 
-fn progress(frame: &mut Frame<'_>, area: Rect, state: &State) {
-    let play = &state.playback;
+fn progress(frame: &mut Frame<'_>, area: Rect, data: &Data) {
+    let play = &data.playback;
     let icon = match play.status {
         PlayStatus::Playing => "▶",
         PlayStatus::Paused => "⏸",
-        PlayStatus::Loading => theme::spinner(state.tick),
+        PlayStatus::Loading => theme::spinner(data.tick),
         PlayStatus::Stopped => "■",
     };
     let left = format!(" {icon}  {} ", theme::fmt_time(play.position));
@@ -220,7 +210,7 @@ fn progress(frame: &mut Frame<'_>, area: Rect, state: &State) {
     } else {
         len * usize::from(permille(play.position, play.duration)) / usize::from(theme::PERMILLE)
     };
-    let sweep = usize::try_from(state.tick * 2).unwrap_or(0) % (len + LOADING_SWEEP_WIDTH);
+    let sweep = usize::try_from(data.tick * 2).unwrap_or(0) % (len + LOADING_SWEEP_WIDTH);
     for i in 0..len {
         let x = area.x + lw + u16::try_from(i).unwrap_or(0);
         let (sym, style) = if play.status == PlayStatus::Loading {
@@ -262,8 +252,8 @@ fn volume_line(volume: u8) -> Line<'static> {
     Line::from(spans)
 }
 
-fn controls(frame: &mut Frame<'_>, area: Rect, state: &State) {
-    let queue = &state.queue;
+fn controls(frame: &mut Frame<'_>, area: Rect, data: &Data) {
+    let queue = &data.queue;
     let repeat = match queue.repeat {
         Repeat::Off => "↻ repeat",
         Repeat::All => "↻ all",
@@ -277,7 +267,7 @@ fn controls(frame: &mut Frame<'_>, area: Rect, state: &State) {
         toggle("∞ autoplay", queue.autoplay, PEACH),
         Span::raw("   "),
     ]);
-    let volume = volume_line(state.playback.volume);
+    let volume = volume_line(data.playback.volume);
     let toggles_width = u16::try_from(toggles.width()).unwrap_or(0);
     let volume_width = u16::try_from(volume.width()).unwrap_or(0);
     let [title, toggles_area, volume_area] = Layout::horizontal([
