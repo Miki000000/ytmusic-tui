@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use ratatui::widgets::ListState;
 use ratatui_image::protocol::StatefulProtocol;
 
-use crate::model::{CookieSource, SearchKind, SearchResults, Track};
+use crate::model::{CookieSource, LibrarySection, SearchKind, SearchResults, Track};
 
 const DEFAULT_VOLUME: u8 = 80;
 const RNG_SEED_MASK: u64 = 0x9E37_79B9_0000_0001;
@@ -49,36 +49,6 @@ pub struct BrowseState {
     pub tracks: Vec<Track>,
     pub list: ListState,
     pub loading: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum LibrarySection {
-    #[default]
-    Liked,
-    History,
-    Playlists,
-    Albums,
-    Artists,
-}
-
-impl LibrarySection {
-    pub const ALL: [Self; 5] = [
-        Self::Liked,
-        Self::History,
-        Self::Playlists,
-        Self::Albums,
-        Self::Artists,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Liked => "Liked",
-            Self::History => "History",
-            Self::Playlists => "Playlists",
-            Self::Albums => "Albums",
-            Self::Artists => "Artists",
-        }
-    }
 }
 
 #[derive(Debug, Default)]

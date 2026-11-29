@@ -3,8 +3,8 @@ use rustypipe::model::{AlbumItem, ArtistId, ArtistItem, MusicPlaylistItem, Track
 use rustypipe::{client::RustyPipe, model::Thumbnail};
 use std::time::Duration;
 
+use crate::model::LibrarySection;
 use crate::model::{Album, Artist, Collection, Playlist, SearchKind, SearchResults, Track};
-use crate::state::LibrarySection;
 
 const HTTP_UNAUTHORIZED: u16 = 401;
 const HTTP_FORBIDDEN: u16 = 403;

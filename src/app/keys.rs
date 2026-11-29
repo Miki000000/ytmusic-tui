@@ -2,8 +2,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
 
 use super::{App, Direction, Edge, Hovered, QueueMode, RadioMode, ResultsFrom, Source};
-use crate::model::{SearchKind, SearchResults, Track};
-use crate::state::{AccountPopup, Advance, AuthStatus, LibrarySection, Repeat, ToastLevel, View};
+use crate::model::{LibrarySection, SearchKind, SearchResults, Track};
+use crate::state::{AccountPopup, Advance, AuthStatus, Repeat, ToastLevel, View};
 
 const SEEK_SECS: i32 = 5;
 const VOLUME_STEP: u8 = 5;

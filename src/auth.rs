@@ -158,7 +158,7 @@ pub async fn cli(args: &[String]) -> Result<bool> {
                 _ => bail!("usage: ytmusic-tui login --browser <name> | --cookies <file>"),
             };
             login(&api, &netscape).await?;
-            let liked = api.library(crate::state::LibrarySection::Liked).await;
+            let liked = api.library(crate::model::LibrarySection::Liked).await;
             match liked {
                 Ok(items) => println!("Logged in ({} liked songs)", items.len()),
                 Err(error) => println!("Logged in, but the library could not be read: {error}"),

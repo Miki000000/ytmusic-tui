@@ -14,11 +14,9 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::api::{self, Api};
 use crate::auth;
-use crate::model::{Collection, SearchResults, Track};
+use crate::model::{Collection, LibrarySection, SearchResults, Track};
 use crate::player::{Player, PlayerEvent};
-use crate::state::{
-    Advance, AuthStatus, LibrarySection, PlayStatus, Preview, State, Toast, ToastLevel, View,
-};
+use crate::state::{Advance, AuthStatus, PlayStatus, Preview, State, Toast, ToastLevel, View};
 use crate::visualizer::Visualizer;
 use crate::{art, ui};
 

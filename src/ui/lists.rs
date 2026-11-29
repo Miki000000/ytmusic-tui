@@ -11,8 +11,8 @@ use super::theme::{
     self, BASE, EQ, GREEN, MAUVE, OVERLAY, PEACH, SUBTEXT, SURFACE, TEXT, bold, dim, fg,
 };
 use super::{Border, Icon, empty_state, pane};
-use crate::model::{Album, Artist, Playlist, SearchKind, SearchResults, Track};
-use crate::state::{AuthStatus, LibrarySection, State, View};
+use crate::model::{Album, Artist, LibrarySection, Playlist, SearchKind, SearchResults, Track};
+use crate::state::{AuthStatus, State, View};
 
 const PROMPT_WIDTH: u16 = 3;
 const ARTIST_COLUMN_MIN_WIDTH: u16 = 44;

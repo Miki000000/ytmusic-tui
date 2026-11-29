@@ -94,3 +94,33 @@ impl SearchResults {
         self.len() == 0
     }
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LibrarySection {
+    #[default]
+    Liked,
+    History,
+    Playlists,
+    Albums,
+    Artists,
+}
+
+impl LibrarySection {
+    pub const ALL: [Self; 5] = [
+        Self::Liked,
+        Self::History,
+        Self::Playlists,
+        Self::Albums,
+        Self::Artists,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Liked => "Liked",
+            Self::History => "History",
+            Self::Playlists => "Playlists",
+            Self::Albums => "Albums",
+            Self::Artists => "Artists",
+        }
+    }
+}
