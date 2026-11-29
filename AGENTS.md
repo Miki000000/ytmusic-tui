@@ -38,24 +38,23 @@ nix develop -c cargo deny check
 | File | Responsibility |
 |---|---|
 | `src/main.rs` | entry point, terminal setup/teardown |
-| `src/app.rs` (+ `src/app/*`) | event loop, key handling, orchestration; the only writer of `State` |
+| `src/app.rs` (+ `src/app/*`) | event loop, key handling, orchestration; the only writer of `Data` |
 | `src/api.rs` | YouTube Music queries via rustypipe (unauthenticated) |
 | `src/auth.rs` | cookie login/logout, validation, 0600 credential storage in `~/.config/ytmusic-tui`, `login`/`logout` CLI |
 | `src/browsers.rs` | detects installed browsers (Firefox family incl. Zen/LibreWolf/Floorp, Chromium family) for cookie import |
 | `src/player.rs` | mpv child process over JSON IPC |
 | `src/art.rs` | cover download and `ratatui-image` protocol setup |
-| `src/model.rs` | domain types (tracks, albums, artists, playlists) |
-| `src/state.rs` | view model |
+| `src/model.rs` | domain types (tracks, albums, artists, playlists, `LibrarySection`) |
+| `src/state.rs` | view model: `Data` (written only by app) + `ViewState` (list selection, scroll, images) |
 | `src/ui.rs` (+ `src/ui/*`) | ratatui rendering |
 | `src/visualizer.rs` | audio capture, FFT, spectrum bands |
 | `xtask/` | `cargo xtask lint` semantic linter |
 
 ## Contracts
 
-- `state.rs` is the view model, written by app logic. UI reads it and may mutate only `ListState`s, scroll offsets and `cover` during draw.
-- `ui::draw(frame: &mut ratatui::Frame<'_>, state: &mut State)` is called every frame (~30 fps).
-- Visualizer: `Visualizer::spawn() -> Visualizer` never fails (captures `@DEFAULT_MONITOR@` via libpulse-simple, falls back to a synthetic spectrum). `fill(&mut self, out: &mut [f32], playing: bool)` writes smoothed 0..=1 log-spaced bands, low→high, into `out` (any length); when `!playing` they decay to 0. `is_live(&self) -> bool`. App keeps `state.spectrum` at 64 bands and sets `state.spectrum_live`; UI resamples to its width.
-- Album art: `Picker::from_query_stdio()` after terminal init (fallback `Picker::halfblocks()`); cover URL size suffix `=wNNN-hNNN...` is rewritten to `=w544-h544`; decoded with `image`, stored as `picker.new_resize_protocol(img)` in `state.cover`; UI renders with `StatefulImage`.
+- `state.rs` is the view model: `Data` is written by app logic only, `ViewState` holds list selection, scroll offsets and images. `ui::draw(frame: &mut ratatui::Frame<'_>, data: &Data, view: &mut ViewState)` is called every frame (~30 fps); the compiler enforces that the UI only mutates `ViewState`.
+- Visualizer: `Visualizer::spawn() -> Visualizer` never fails (captures `@DEFAULT_MONITOR@` via libpulse-simple, falls back to a synthetic spectrum). `fill(&mut self, out: &mut [f32], playing: bool)` writes smoothed 0..=1 log-spaced bands, low→high, into `out` (any length); when `!playing` they decay to 0. `is_live(&self) -> bool`. App keeps `data.spectrum` at 64 bands and sets `data.spectrum_live`; UI resamples to its width.
+- Album art: `Picker::from_query_stdio()` after terminal init (fallback `Picker::halfblocks()`); cover URL size suffix `=wNNN-hNNN...` is rewritten to `=w544-h544`; decoded with `image`, stored as `picker.new_resize_protocol(img)` in `view.cover`; UI renders with `StatefulImage`.
 
 ## Keybindings
 
@@ -83,4 +82,4 @@ nix develop -c cargo deny check
 
 ## Visual direction
 
-Modern, lightweight, beautiful. True-color gradients (Catppuccin-Mocha-like palette: mauve/pink/peach/sky accents on dark), rounded borders, generous padding, bold accent titles. Layout: header (logo + view tabs + status), main pane (search/browse/queue/lyrics) beside a "Now Playing" card with album art, title, artist/album; full-width visualizer (gradient mirrored spectrum bars plus a flowing braille wave); footer player bar with gradient progress, time, shuffle/repeat/autoplay/volume indicators. Animate via `state.tick`; loading spinners; toasts; centered help overlay; friendly empty states.
+Modern, lightweight, beautiful. True-color gradients (Catppuccin-Mocha-like palette: mauve/pink/peach/sky accents on dark), rounded borders, generous padding, bold accent titles. Layout: header (logo + view tabs + status), main pane (search/browse/queue/lyrics) beside a "Now Playing" card with album art, title, artist/album; full-width visualizer (gradient mirrored spectrum bars plus a flowing braille wave); footer player bar with gradient progress, time, shuffle/repeat/autoplay/volume indicators. Animate via `data.tick`; loading spinners; toasts; centered help overlay; friendly empty states.
