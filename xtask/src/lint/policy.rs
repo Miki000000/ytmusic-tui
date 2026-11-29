@@ -1,9 +1,10 @@
 //! Rules that hold for any Rust project: error types and glob imports.
 
+use ra_ap_syntax::SyntaxNode;
 use ra_ap_syntax::ast::{self, AstNode as _, HasArgList as _, HasGenericArgs as _, HasName as _};
-use ra_ap_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 
 use super::Cx;
+use super::attrs;
 use super::paths::Uses;
 
 pub fn check(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses) {
@@ -75,7 +76,7 @@ fn error_types(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses) {
             cx.at(
                 start(name.syntax()),
                 "forbidden-error-types",
-                "`map_err` flattens the error into a string, dropping its source chain; keep the error and add context with `wrap_err`".into(),
+                "`map_err` flattens the error into a string, dropping its source chain; keep the error and add context with `.wrap_err(..)` or `.wrap_err_with(|| ..)`".into(),
             );
         }
     }
@@ -127,7 +128,8 @@ fn has_run(tokens: &[String], run: &[&str]) -> bool {
         .any(|window| window.iter().zip(run).all(|(token, want)| token == want))
 }
 
-/// `|e| e.to_string()`, `|e| format!("{e}")`, `|e| format!("{}", e)`, also inside `eyre!(..)`.
+/// `|e| e.to_string()`, or any macro in the body that formats `e` into its literal:
+/// `format!("{e}")`, `eyre!("{}", e)`, `anyhow!("x {cause}", cause = e)`.
 fn stringifies_param(closure: &ast::ClosureExpr) -> bool {
     let param = closure
         .param_list()
@@ -139,17 +141,33 @@ fn stringifies_param(closure: &ast::ClosureExpr) -> bool {
     let Some(name) = param.name().map(|name| name.text().to_owned()) else {
         return false;
     };
-    let tokens: Vec<String> = body
+    has_run(
+        &attrs::tokens(body.syntax()),
+        &[&name, ".", "to_string", "(", ")"],
+    ) || body
         .syntax()
-        .descendants_with_tokens()
-        .filter_map(SyntaxElement::into_token)
-        .filter(|tok| !matches!(tok.kind(), SyntaxKind::WHITESPACE | SyntaxKind::COMMENT))
-        .map(|tok| tok.text().to_owned())
-        .collect();
-    let inline = format!("\"{{{name}}}\"");
-    has_run(&tokens, &[&name, ".", "to_string", "(", ")"])
-        || has_run(&tokens, &["format", "!", "(", &inline, ")"])
-        || has_run(&tokens, &["format", "!", "(", "\"{}\"", ",", &name, ")"])
+        .descendants()
+        .filter_map(ast::MacroCall::cast)
+        .any(|mac| formats_param(&mac, &name))
+}
+
+/// A format literal that names `name` inline, or a `{..}` literal with `name` as a bare argument.
+fn formats_param(mac: &ast::MacroCall, name: &str) -> bool {
+    let Some(tree) = mac.token_tree() else {
+        return false;
+    };
+    let tokens = attrs::tokens(tree.syntax());
+    let literals = || tokens.iter().filter(|tok| tok.contains('"'));
+    let (inline, with_spec) = (format!("{{{name}}}"), format!("{{{name}:"));
+    let captured = literals().any(|lit| lit.contains(&inline) || lit.contains(&with_spec));
+    let bare_arg = tokens.iter().enumerate().any(|(index, tok)| {
+        let before = index.checked_sub(1).and_then(|prev| tokens.get(prev));
+        let after = tokens.get(index + 1);
+        tok == name
+            && before.is_some_and(|prev| prev == "," || prev == "=")
+            && after.is_some_and(|next| matches!(next.as_str(), "," | ")" | "]" | "}"))
+    });
+    captured || (bare_arg && literals().any(|lit| lit.contains('{')))
 }
 
 fn boxes_std_error(path: &ast::Path, uses: &Uses) -> bool {

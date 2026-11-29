@@ -161,7 +161,7 @@ fn main() -> std::io::Result<ExitCode> {
     if !missing.is_empty() {
         writeln!(
             std::io::stderr(),
-            "xtask lint: scoped paths match no file, so their rules would silently stop: {}",
+            "xtask lint: scoped paths match no file, so their rules would silently stop: {}; update the path constants in `src/lint/project_rules.rs` to the new names",
             missing.join(", ")
         )?;
         return Ok(ExitCode::from(2));

@@ -35,7 +35,17 @@ fn stringifying() {
     x.map_err(|e| { e.to_string() }); //~ forbidden-error-types
     x.map_err(|e| e.wrap_err("context"));
     x.map_err(|e| Error::Io(e));
-    x.map_err(|e| format!("failed: {e}"));
+    x.map_err(|e| format!("failed: {e}")); //~ forbidden-error-types
+    x.map_err(|e| eyre!("failed: {e}")); //~ forbidden-error-types
+    x.map_err(|e| eyre!("failed: {e:?}")); //~ forbidden-error-types
+    x.map_err(|e| anyhow!("failed: {}", e)); //~ forbidden-error-types
+    x.map_err(|e| format_err!("failed {:?}: {}", path, e)); //~ forbidden-error-types
+    x.map_err(|e| eyre!("failed: {cause}", cause = e)); //~ forbidden-error-types
+    x.map_err(|e| Report::msg(format!("failed: {e}"))); //~ forbidden-error-types
+    x.map_err(|e| eyre!(e));
+    x.map_err(|e| eyre!("failed: {}", other));
+    x.map_err(|e| eyre!("failed: {}", e.kind()));
+    x.map_err(|e| eyre!("failed: {other}"));
     x.map_err(|e| other.to_string());
     x.map_err(|e| e.to_string_lossy());
     x.map(|e| e.to_string());

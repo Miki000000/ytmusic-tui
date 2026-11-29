@@ -16,7 +16,10 @@ mod policy;
 mod project;
 mod project_rules;
 mod results;
+mod security;
+mod select_timer;
 mod test_rules;
+mod types;
 mod ui_contract;
 
 pub use project::{Project, SourceFileRef};
@@ -24,7 +27,7 @@ pub use project_rules::{SCOPED_PATHS, in_scope};
 
 /// Every rule fails the run: a rule is added only once `src/` is clean (size it first with
 /// `cargo xtask measure`), so a finding is always a regression. These hold for any Rust project.
-const GENERIC_RULES: [&str; 29] = [
+const GENERIC_RULES: [&str; 33] = [
     "comment-without-why",
     "redundant-doc",
     "redundant-comment",
@@ -41,6 +44,7 @@ const GENERIC_RULES: [&str; 29] = [
     "magic-number",
     "drop-call-result",
     "swallowed-error",
+    "result-to-default",
     "test-without-assertion",
     "deferral-phrase",
     "narrative-comment",
@@ -54,6 +58,9 @@ const GENERIC_RULES: [&str; 29] = [
     "masked-test-failure",
     "cfg-test-in-production",
     "fixed-temp-path",
+    "secret-in-debug",
+    "select-timer-reset",
+    "sql-format",
 ];
 
 /// Rules about this project's own layout (`project_rules.rs`, `ui_contract.rs`); dropping them is
@@ -164,6 +171,8 @@ pub fn lint_source(path: &Path, text: &str, project: &Project) -> Vec<Diag> {
     naming::check(&mut cx, &root, &uses, &file);
     magic::check(&mut cx, path, &root, &uses);
     results::check(&mut cx, &root, &uses, &file);
+    security::check(&mut cx, &root);
+    select_timer::check(&mut cx, &root, &uses);
     hygiene::check(&mut cx, &root, &file);
     test_rules::check(&mut cx, &root, &uses);
     cx.finish()

@@ -93,12 +93,9 @@ fn run_fixture(name: &str, fixture: &Fixture) -> Vec<String> {
 fn fixtures() -> Vec<(String, Fixture)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
     let mut paths: Vec<_> = std::fs::read_dir(&dir)
-        .map(|entries| {
-            entries
-                .filter_map(|entry| Some(entry.ok()?.path()))
-                .collect()
-        })
-        .unwrap_or_default();
+        .expect("xtask/fixtures is readable")
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .collect();
     paths.sort();
     paths
         .iter()

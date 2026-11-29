@@ -15,9 +15,12 @@ Goal: a project-agnostic, Clippy-like linter that statically and deterministical
 | `src/lint/comments.rs` | `comment-without-why`, `redundant-doc`, `redundant-comment`, `commented-out-code`, `todo-marker` |
 | `src/lint/hygiene.rs` | `test-without-assertion`, `deferral-phrase`, `narrative-comment`, `blanket-expect`, `version-suffix-ident`, `const-named-after-value`, `unused-underscore-param` |
 | `src/lint/test_rules.rs` | `test-cannot-fail`, `tautological-assert`, `assert-in-detached-task`, `masked-test-failure`, `cfg-test-in-production`, `fixed-temp-path`; the failure-point helpers `test-without-assertion` uses |
-| `src/lint/results.rs` | `drop-call-result`, `swallowed-error` |
+| `src/lint/results.rs` | `drop-call-result`, `swallowed-error`, `result-to-default` |
 | `src/lint/policy.rs` | `forbidden-error-types`, `unresolved-glob` |
+| `src/lint/security.rs` | `secret-in-debug`, `sql-format` |
+| `src/lint/select_timer.rs` | `select-timer-reset` |
 | `src/lint/naming.rs` | `short-ident`, `bool-literal-arg` |
+| `src/lint/types.rs` | local type map of receivers (parameters, `self.field`, `let`) that feeds `blocking-transitive` |
 | `src/lint/magic.rs` | `magic-number` |
 | `src/lint/fixtures.rs` | fixture harness (`//@ rules:`, `//@ file:`, `//~ rule`), requires one failing and one clean case per rule |
 | `fixtures/*.rs` | everything except the project ones listed below |
@@ -43,6 +46,7 @@ Goal: a project-agnostic, Clippy-like linter that statically and deterministical
 | `src/lint.rs` | re-exports `project_rules::{SCOPED_PATHS, in_scope}`; `lint_source` calls `project_rules::check` |
 | `src/lint/policy.rs` messages | suggest `color_eyre::Report`; make the suggested error type configurable |
 | `src/lint/magic.rs` `named_by_callee` | exempts `Constraint::*` (ratatui) and `.mode(..)` (credential rules) |
+| `src/lint/security.rs` `SECRET_SEGMENTS` | the `sapisid` segment of `secret-in-debug` is the name of a Google cookie |
 | output | prints `xtask lint:`; `Diag` has no column |
 
 ## Contracts to keep
@@ -73,3 +77,14 @@ Test rules approved but not built:
 - `test-without-subject`: a test must cite some item of the crate (a type in a turbofish or annotation counts, a lone `const` does not); needs per-crate item facts and tuning on `src/` first.
 - `float-assert-eq`: opt-in only, since exact float equality is right for values that are copied, not computed.
 - `#[cfg(test)]` on a fn or impl outside a test module: clippy's `tests_outside_test_module` covers part of it, and the rest needs a definition of "test-only helper" first.
+
+Rules measured or considered and left out:
+
+- `.ok()` in `swallowed-error`: no syntactic criterion separates a fallback from a swallowed error (`player.rs:149` vs `download.rs:241`).
+- `missing-module-doc`: Goodhart, the doc written to satisfy it is generic, and `AGENTS.md` already has the module map.
+- `stale-doc-reference`: precision unknown, needs a corpus measurement first.
+- `toctou-path`: check-then-use on a path needs dataflow this linter does not have.
+- `shell-injection`: `Command::new("sh").arg("-c")` with interpolation needs a sound line between a fixed and a built string; no corpus case yet.
+- `unitless-duration`: needs exemptions first, names with a unit as the last segment (`ms`, `millis`, `us`, `micros`, `ns`, `nanos`, `secs`, `seconds`, `mins`, `minutes`, `hours`, `days`) and fields of `Serialize`/`Deserialize` structs.
+- `deref-newtype`: `Deref` on a newtype is sometimes the point; telling that apart takes types.
+- `#![deny(warnings)]` in `blanket-expect`: it does not silence a lint, it raises one, so it is not the same smell; undecided whether it belongs.

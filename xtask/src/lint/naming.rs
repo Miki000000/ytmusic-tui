@@ -47,7 +47,7 @@ fn short_idents(cx: &mut Cx<'_>, root: &SyntaxNode) {
         cx.at(
             start(name.syntax()),
             "short-ident",
-            format!("`{text}` says nothing to the reader; rename it after what the value is"),
+            format!("`{text}` is a one-letter name, so readers must trace its definition to learn what it holds; rename it after what the value is"),
         );
     }
 }

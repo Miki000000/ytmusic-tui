@@ -4,12 +4,26 @@ use ra_ap_syntax::SyntaxNode;
 use ra_ap_syntax::ast::{self, AstNode as _, HasArgList as _, HasName as _};
 
 use super::Cx;
+use super::attrs;
 use super::flow;
 use super::paths::{Uses, segments};
 use super::project::{CrateFacts, FileFacts};
 
 const DROP_RULE: &str = "drop-call-result";
 const SWALLOW_RULE: &str = "swallowed-error";
+const DEFAULT_RULE: &str = "result-to-default";
+/// Methods that turn a `Result` into a plain value, dropping the error on the way.
+const DEFAULTING: [&str; 4] = ["ok", "unwrap_or_default", "unwrap_or", "unwrap_or_else"];
+/// Methods that reshape a `Result` and keep it one, so the call before them is still the source.
+const PASSTHROUGH: [&str; 5] = ["map", "map_err", "and_then", "inspect", "inspect_err"];
+/// Std-library prefixes whose functions all return `io::Result`.
+const IO_MODULES: [&[&str]; 3] = [&["std", "fs"], &["std", "io"], &["tokio", "fs"]];
+/// Builders whose chain ends in a `Result`: `spawn` and `build`.
+const FALLIBLE_BUILDERS: [&[&str]; 3] = [
+    &["std", "thread", "Builder", "new"],
+    &["reqwest", "Client", "builder"],
+    &["reqwest", "ClientBuilder", "new"],
+];
 /// Names that return a `Result` wherever they come from, so a same-named method of this crate
 /// with the same arity cannot excuse them: the collision is exactly what this list is for.
 const FALLIBLE: [&str; 14] = [
@@ -48,6 +62,7 @@ pub fn check(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses, file: &FileFacts<'
     swallowed_errors(cx, root);
     if let Some(facts) = file.facts {
         dropped_results(cx, root, uses, facts);
+        results_to_default(cx, root, uses, facts);
     }
 }
 
@@ -190,7 +205,7 @@ fn fallible_name(
         let path = callee.path()?;
         let name = segments(&path)?.pop()?;
         let arity = arg_count(call.arg_list());
-        let known = if crate_path(&path, uses, facts)? {
+        let known = if facts.owns(&path, uses, None)? {
             Some(
                 facts
                     .function_returns
@@ -217,25 +232,85 @@ fn fallible_name(
 
 /// `std::thread::Builder::new()…spawn(..)` returns an `io::Result` however it is spelled.
 fn starts_in_thread_builder(expr: &ast::Expr, uses: &Uses) -> bool {
+    chain_start(expr, uses).is_some_and(|full| full == ["std", "thread", "Builder", "new"])
+}
+
+/// The resolved path of the call a method chain starts with.
+fn chain_start(expr: &ast::Expr, uses: &Uses) -> Option<Vec<String>> {
     flow::chain_of(expr.syntax())
         .root
         .and_then(|root| root.expr())
         .and_then(|callee| uses.resolve_expr_at(&callee, None))
-        .is_some_and(|full| full == ["std", "thread", "Builder", "new"])
 }
 
-/// Whether a called path names this crate's own function; `None` when it cannot be told.
-fn crate_path(path: &ast::Path, uses: &Uses, facts: &CrateFacts) -> Option<bool> {
-    let written = segments(path)?;
-    let resolved = uses.resolve(path)?;
-    let first = resolved.first()?.as_str();
-    let unimported = written.len() == 1 && resolved == written;
-    Some(
-        unimported
-            || matches!(first, "crate" | "self" | "super" | "Self")
-            || facts.modules.contains(first)
-            || facts.types.contains(first),
-    )
+fn results_to_default(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses, facts: &CrateFacts) {
+    for call in root.descendants().filter_map(ast::MethodCallExpr::cast) {
+        let Some(method) = call.name_ref() else {
+            continue;
+        };
+        let propagated = call
+            .syntax()
+            .parent()
+            .is_some_and(|parent| parent.kind() == ra_ap_syntax::SyntaxKind::TRY_EXPR);
+        if !DEFAULTING.contains(&method.text()) || propagated || attrs::in_test(call.syntax()) {
+            continue;
+        }
+        let Some(source) = call
+            .receiver()
+            .and_then(|receiver| fallible_source(&receiver, uses, facts))
+        else {
+            continue;
+        };
+        cx.at(
+            start(method.syntax()),
+            DEFAULT_RULE,
+            format!("`{source}` fails into a default with no trace, so the cause is lost and the program carries on with wrong data; propagate with `?`, match the expected error (e.g. `NotFound`) and log or return the rest, or justify the fallback in a `lint-allow`"),
+        );
+    }
+}
+
+/// The name of the call that yields the `Result` a `.ok()`-like method is applied to.
+fn fallible_source(receiver: &ast::Expr, uses: &Uses, facts: &CrateFacts) -> Option<String> {
+    let mut expr = peel(receiver.clone());
+    while let ast::Expr::MethodCallExpr(call) = &expr
+        && PASSTHROUGH.contains(&call.name_ref()?.text())
+    {
+        expr = peel(call.receiver()?);
+    }
+    if let ast::Expr::MethodCallExpr(call) = &expr {
+        let name = call.name_ref()?.text().to_owned();
+        let arity = arg_count(call.arg_list());
+        let builder = chain_start(&expr, uses)
+            .is_some_and(|full| FALLIBLE_BUILDERS.contains(&full_refs(&full).as_slice()));
+        let crate_result = facts.method_returns.get(&(name.clone(), arity)) == Some(&true);
+        return (builder || FALLIBLE.contains(&name.as_str()) || crate_result).then_some(name);
+    }
+    let ast::Expr::CallExpr(call) = &expr else {
+        return None;
+    };
+    let ast::Expr::PathExpr(callee) = call.expr()? else {
+        return None;
+    };
+    let path = callee.path()?;
+    let name = segments(&path)?.pop()?;
+    let full = uses.resolve(&path)?;
+    let refs = full_refs(&full);
+    let io = IO_MODULES
+        .iter()
+        .any(|module| refs.len() > module.len() && refs.starts_with(module));
+    let file = matches!(
+        refs.as_slice(),
+        [.., "File", "open" | "create" | "create_new"]
+    );
+    let crate_result = facts.owns(&path, uses, None)? && {
+        let arity = arg_count(call.arg_list());
+        facts.function_returns.get(&(name.clone(), arity)) == Some(&true)
+    };
+    (io || file || crate_result).then_some(name)
+}
+
+fn full_refs(full: &[String]) -> Vec<&str> {
+    full.iter().map(String::as_str).collect()
 }
 
 #[derive(PartialEq, Eq)]
@@ -320,7 +395,7 @@ fn ignores_error(pat: Option<&ast::Pat>, variant: &str) -> bool {
 }
 
 fn swallowed_errors(cx: &mut Cx<'_>, root: &SyntaxNode) {
-    const MSG: &str = "the error is thrown away; log it, propagate it with `?`, or say in a `lint-allow` why it cannot matter";
+    const MSG: &str = "this discards the error, so the failure goes unnoticed and its diagnosis is lost; log it, propagate it with `?`, or say in a `lint-allow` why it cannot matter";
     for arm in root.descendants().filter_map(ast::MatchArm::cast) {
         let body = arm.expr().and_then(|body| trivial(&body));
         if ignores_error(arm.pat().as_ref(), "Err")

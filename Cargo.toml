@@ -35,6 +35,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 lto = "thin"
 codegen-units = 1
 strip = true
+# a wrapped counter or offset in release would silently corrupt playback state, so panic instead
+overflow-checks = true
 
 [workspace]
 members = [".", "xtask"]

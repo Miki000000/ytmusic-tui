@@ -5,7 +5,8 @@ use super::Cx;
 use super::flow;
 use super::macros::{self, Body};
 use super::paths::Uses;
-use super::project::{FileFacts, FileOrigin, FnKey};
+use super::project::{CrateFacts, FileFacts, FileOrigin, FnKey, enclosing_type};
+use super::types;
 
 const RULE: &str = "blocking-in-async";
 const PROBE_RULE: &str = "blocking-fs-probe";
@@ -113,6 +114,7 @@ enum Finding {
 struct Walk<'w> {
     uses: &'w Uses,
     origin: &'w FileOrigin,
+    facts: Option<&'w CrateFacts>,
     anchor: Option<&'w SyntaxNode>,
     map: &'w dyn Fn(usize) -> usize,
 }
@@ -121,6 +123,7 @@ pub fn check(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses, file: &FileFacts<'
     let walk = Walk {
         uses,
         origin: &file.origin,
+        facts: file.facts,
         anchor: None,
         map: &|offset| offset,
     };
@@ -159,10 +162,16 @@ pub fn check(cx: &mut Cx<'_>, root: &SyntaxNode, uses: &Uses, file: &FileFacts<'
 }
 
 /// What a sync function body blocks on and which crate functions it calls, for the call graph.
-pub fn sync_body(body: &SyntaxNode, uses: &Uses, origin: &FileOrigin) -> Found {
+pub fn sync_body(
+    body: &SyntaxNode,
+    uses: &Uses,
+    origin: &FileOrigin,
+    facts: Option<&CrateFacts>,
+) -> Found {
     let walk = Walk {
         uses,
         origin,
+        facts,
         anchor: None,
         map: &|offset| offset,
     };
@@ -320,12 +329,27 @@ fn classify(node: &SyntaxNode, walk: &Walk<'_>) -> Option<(Finding, usize)> {
     if FS_PROBES.contains(&name.as_str()) && !awaited(call.syntax()) && !receiver_awaited(&call) {
         return Some((Finding::Site(PROBE_RULE, format!(".{name}()")), name_at));
     }
-    let ast::Expr::PathExpr(receiver) = call.receiver()? else {
-        return None;
-    };
-    let on_self = receiver.path()?.as_single_name_ref()?.text() == "self";
-    let key = FileOrigin::method_key(walk.anchor.unwrap_or_else(|| call.syntax()), &name)?;
-    on_self.then(|| (Finding::Call(vec![key], format!("self.{name}()")), name_at))
+    let receiver = call.receiver()?;
+    let owner_at = walk.anchor.unwrap_or_else(|| call.syntax());
+    let on_self = matches!(&receiver, ast::Expr::PathExpr(path)
+        if path.path().and_then(|full| full.as_single_name_ref()).is_some_and(|ident| ident.text() == "self"));
+    let ty = if on_self {
+        enclosing_type(owner_at)
+    } else {
+        walk.facts.and_then(|facts| {
+            let scope = types::Scope {
+                uses: walk.uses,
+                facts,
+                anchor: walk.anchor,
+            };
+            scope.receiver_type(&receiver, call.syntax(), owner_at)
+        })
+    }?;
+    let shown = format!("{}.{name}()", receiver.syntax().text());
+    Some((
+        Finding::Call(vec![FnKey::Assoc { ty, name }], shown),
+        name_at,
+    ))
 }
 
 fn method_blocks(call: &ast::MethodCallExpr, name: &str, walk: &Walk<'_>) -> bool {

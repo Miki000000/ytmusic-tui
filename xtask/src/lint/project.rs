@@ -4,12 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
-use ra_ap_syntax::ast::{self, AstNode as _, HasName as _};
+use ra_ap_syntax::ast::{self, AstNode as _, HasGenericArgs as _, HasName as _};
 use ra_ap_syntax::{SyntaxKind, SyntaxNode};
 
 use super::blocking::{self, Site};
 use super::paths::{Uses, segments};
 use super::project_rules::{DATA_FILES, DATA_ROOT, STATE_FILE};
+use super::types;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SourceFileRef<'a> {
@@ -43,7 +44,7 @@ impl FnKey {
 }
 
 /// Name of the type whose `impl` (or the `trait`) the node sits in.
-fn enclosing_type(at: &SyntaxNode) -> Option<String> {
+pub fn enclosing_type(at: &SyntaxNode) -> Option<String> {
     let owner = at
         .ancestors()
         .find(|node| matches!(node.kind(), SyntaxKind::IMPL | SyntaxKind::TRAIT))?;
@@ -107,11 +108,30 @@ pub struct CrateFacts {
     pub value_names: BTreeSet<String>,
     pub modules: BTreeSet<String>,
     pub types: BTreeSet<String>,
+    /// `(struct, field)` to the crate type the field holds, looking through `&`/`Arc`/`Rc`/`Box`.
+    pub field_types: BTreeMap<(String, String), String>,
+    /// `(type, name)` of every associated function without `self` that returns `Self`, mapped to
+    /// whether the return is wrapped in `Result`/`Option` (so callers must unwrap it).
+    pub constructors: BTreeMap<(String, String), bool>,
     functions: BTreeMap<FnKey, FnInfo>,
     blocking: BTreeMap<FnKey, Blocking>,
 }
 
 impl CrateFacts {
+    /// Whether a path names this crate's own item; `None` when it cannot be told.
+    pub fn owns(&self, path: &ast::Path, uses: &Uses, anchor: Option<&SyntaxNode>) -> Option<bool> {
+        let written = segments(path)?;
+        let resolved = uses.resolve_at(path, anchor)?;
+        let first = resolved.first()?.as_str();
+        let unimported = written.len() == 1 && resolved == written;
+        Some(
+            unimported
+                || matches!(first, "crate" | "self" | "super" | "Self")
+                || self.modules.contains(first)
+                || self.types.contains(first),
+        )
+    }
+
     /// `a → b → .is_dir() at src/x.rs:7`, or `None` when the callee never blocks.
     pub fn blocking_chain(&self, key: &FnKey) -> Option<String> {
         let mut hops = Vec::new();
@@ -258,12 +278,31 @@ impl Project {
             data_types: reachable_types(&data_roots),
             crates: BTreeMap::new(),
         };
-        for file in files {
+        let parsed: Vec<(&SourceFileRef<'_>, SyntaxNode, Uses)> = files
+            .iter()
+            .map(|file| {
+                let root = super::parse(file.text);
+                let uses = Uses::new(&root);
+                (file, root, uses)
+            })
+            .collect();
+        for (file, root, _) in &parsed {
             let facts = project
                 .crates
                 .entry(crate_of(file.path).to_owned())
                 .or_default();
-            collect_items(facts, file);
+            collect_items(facts, file, root);
+        }
+        for (file, root, uses) in &parsed {
+            if let Some(facts) = project.crates.get_mut(crate_of(file.path)) {
+                let fields = field_types(facts, root, uses);
+                facts.field_types.extend(fields);
+            }
+        }
+        for (file, root, uses) in &parsed {
+            if let Some(facts) = project.crates.get_mut(crate_of(file.path)) {
+                record_functions(facts, file, root, uses);
+            }
         }
         for facts in project.crates.values_mut() {
             facts.close_over_calls();
@@ -344,11 +383,10 @@ fn names_of<N: ast::HasName>(items: impl Iterator<Item = N>) -> impl Iterator<It
         .map(|name| name.text().to_owned())
 }
 
-fn collect_items(facts: &mut CrateFacts, file: &SourceFileRef<'_>) {
-    let root = super::parse(file.text);
-    let uses = Uses::new(&root);
-    let origin = FileOrigin::new(file.path);
-    facts.modules.extend(origin.module.iter().skip(1).cloned());
+fn collect_items(facts: &mut CrateFacts, file: &SourceFileRef<'_>, root: &SyntaxNode) {
+    facts
+        .modules
+        .extend(FileOrigin::new(file.path).module.into_iter().skip(1));
     facts
         .modules
         .extend(names_of(root.descendants().filter_map(ast::Module::cast)));
@@ -358,11 +396,55 @@ fn collect_items(facts: &mut CrateFacts, file: &SourceFileRef<'_>) {
     facts
         .types
         .extend(names_of(root.descendants().filter_map(ast::Trait::cast)));
-    record_values(facts, &root);
+    record_values(facts, root);
     for function in root.descendants().filter_map(ast::Fn::cast) {
         record_signature(facts, &function);
+    }
+}
+
+/// Needs every type of the crate known, so it runs after `collect_items` of all files.
+fn field_types(
+    facts: &CrateFacts,
+    root: &SyntaxNode,
+    uses: &Uses,
+) -> Vec<((String, String), String)> {
+    let scope = types::Scope {
+        uses,
+        facts,
+        anchor: None,
+    };
+    root.descendants()
+        .filter_map(ast::Struct::cast)
+        .filter_map(|item| {
+            let owner = item.name()?.text().to_owned();
+            let ast::FieldList::RecordFieldList(list) = item.field_list()? else {
+                return None;
+            };
+            Some(
+                list.fields()
+                    .filter_map(|field| {
+                        let name = field.name()?.text().to_owned();
+                        let ty = scope.local_type(&field.ty()?)?;
+                        Some(((owner.clone(), name), ty))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+        .collect()
+}
+
+/// Needs field types and constructors of the whole crate, so it runs last.
+fn record_functions(
+    facts: &mut CrateFacts,
+    file: &SourceFileRef<'_>,
+    root: &SyntaxNode,
+    uses: &Uses,
+) {
+    let origin = FileOrigin::new(file.path);
+    for function in root.descendants().filter_map(ast::Fn::cast) {
         if function.async_token().is_none() {
-            record_function(facts, file, &function, &origin, &uses);
+            record_function(facts, file, &function, &origin, uses);
         }
     }
 }
@@ -419,7 +501,36 @@ fn record_signature(facts: &mut CrateFacts, function: &ast::Fn) {
         &mut facts.function_returns
     };
     *returns.entry((fn_name.clone(), arity)).or_default() |= returns_result;
+    if !is_method
+        && let Some(owner) = enclosing_type(function.syntax())
+        && let Some(wrapped) = function
+            .ret_type()
+            .and_then(|returned| returned.ty())
+            .and_then(|ty| returns_owner(&ty, &owner))
+    {
+        facts
+            .constructors
+            .extend([((owner, fn_name.clone()), wrapped)]);
+    }
     *facts.fn_names.entry(fn_name).or_default() += 1;
+}
+
+/// `Some(false)` for `Self` or the owner itself, `Some(true)` for `Result<Self..>`/`Option<Self>`.
+fn returns_owner(ty: &ast::Type, owner: &str) -> Option<bool> {
+    let ast::Type::PathType(path_type) = ty else {
+        return None;
+    };
+    let segment = path_type.path()?.segment()?;
+    let name = segment.name_ref()?.text().to_owned();
+    if name == "Self" || name == owner {
+        return Some(false);
+    }
+    let inner = segment
+        .generic_arg_list()?
+        .generic_args()
+        .find_map(|arg| ast::TypeArg::cast(arg.syntax().clone())?.ty())?;
+    (matches!(name.as_str(), "Result" | "Option") && returns_owner(&inner, owner) == Some(false))
+        .then_some(true)
 }
 
 fn bool_positions(params: Option<&ast::ParamList>) -> Vec<(usize, usize)> {
@@ -469,7 +580,7 @@ fn record_function(
     let (Some(name), Some(body)) = (function.name(), function.body()) else {
         return;
     };
-    let found = blocking::sync_body(body.syntax(), uses, origin);
+    let found = blocking::sync_body(body.syntax(), uses, origin, Some(facts));
     let direct = found
         .sites
         .into_iter()

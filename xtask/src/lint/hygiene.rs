@@ -224,51 +224,110 @@ fn blanket_expect(cx: &mut Cx<'_>, root: &SyntaxNode) {
     }
 }
 
-fn has_version_suffix(name: &str) -> bool {
+/// The name without its version suffix, `None` when it has none.
+fn version_stem(name: &str) -> Option<&str> {
     let lower = name.to_ascii_lowercase();
-    let numbered = lower.rsplit_once("_v").is_some_and(|(stem, digits)| {
+    let numbered = lower.rsplit_once("_v").filter(|(stem, digits)| {
         !stem.is_empty() && !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())
     });
-    numbered
-        || VERSION_WORDS
+    let cut = match numbered {
+        Some((stem, _)) => stem.len(),
+        None => VERSION_WORDS
             .iter()
-            .any(|suffix| lower.len() > suffix.len() && lower.ends_with(suffix))
+            .find(|suffix| lower.len() > suffix.len() && lower.ends_with(*suffix))
+            .map(|suffix| lower.len() - suffix.len())?,
+    };
+    name.get(..cut)
+}
+
+/// Where a definition lives: the kind of item and the scope its siblings share.
+type DefScope = (&'static str, String);
+
+fn start_of(node: &SyntaxNode) -> String {
+    start(node).to_string()
+}
+
+/// The scope that holds `node`; every `impl` of one type is one scope, since methods meet there.
+fn container(node: &SyntaxNode) -> String {
+    let holder = node.ancestors().skip(1).find(|ancestor| {
+        matches!(
+            ancestor.kind(),
+            SyntaxKind::SOURCE_FILE
+                | SyntaxKind::MODULE
+                | SyntaxKind::FN
+                | SyntaxKind::TRAIT
+                | SyntaxKind::IMPL
+        )
+    });
+    holder.map_or_else(String::new, |found| {
+        ast::Impl::cast(found.clone())
+            .and_then(|item| item.self_ty())
+            .map_or_else(
+                || start_of(&found),
+                |ty| format!("impl {}", ty.syntax().text()),
+            )
+    })
+}
+
+/// `None` for names this rule does not look at, such as a method of a trait impl.
+fn def_scope(name: &ast::Name) -> Option<DefScope> {
+    let parent = name.syntax().parent()?;
+    let in_trait_impl = parent
+        .ancestors()
+        .skip(1)
+        .find_map(ast::Impl::cast)
+        .is_some_and(|item| item.trait_().is_some());
+    match Some(parent.kind()) {
+        Some(SyntaxKind::FN) if !in_trait_impl => Some(("fn", container(&parent))),
+        Some(SyntaxKind::STRUCT) => Some(("struct", container(&parent))),
+        Some(SyntaxKind::ENUM) => Some(("enum", container(&parent))),
+        Some(SyntaxKind::CONST) => Some(("const", container(&parent))),
+        Some(SyntaxKind::STATIC) => Some(("static", container(&parent))),
+        Some(SyntaxKind::VARIANT) => parent
+            .ancestors()
+            .find(|node| node.kind() == SyntaxKind::ENUM)
+            .map(|owner| ("variant", start_of(&owner))),
+        Some(SyntaxKind::RECORD_FIELD) => parent
+            .ancestors()
+            .find(|node| matches!(node.kind(), SyntaxKind::STRUCT | SyntaxKind::VARIANT))
+            .map(|owner| ("field", start_of(&owner))),
+        Some(SyntaxKind::IDENT_PAT)
+            if name
+                .syntax()
+                .ancestors()
+                .any(|ancestor| ancestor.kind() == SyntaxKind::LET_STMT) =>
+        {
+            let owner = parent
+                .ancestors()
+                .find(|node| node.kind() == SyntaxKind::FN);
+            Some(("let", owner.as_ref().map(start_of).unwrap_or_default()))
+        }
+        _ => None,
+    }
 }
 
 fn version_suffixes(cx: &mut Cx<'_>, root: &SyntaxNode) {
-    let defined = root
+    let defined: Vec<(DefScope, ast::Name)> = root
         .descendants()
         .filter_map(ast::Name::cast)
-        .filter(|name| {
-            let parent = name.syntax().parent();
-            let kind = parent.as_ref().map(SyntaxNode::kind);
-            let in_trait_impl = parent
-                .as_ref()
-                .and_then(|fun| fun.ancestors().skip(1).find_map(ast::Impl::cast))
-                .is_some_and(|item| item.trait_().is_some());
-            match kind {
-                Some(SyntaxKind::FN) => !in_trait_impl,
-                Some(
-                    SyntaxKind::STRUCT
-                    | SyntaxKind::ENUM
-                    | SyntaxKind::VARIANT
-                    | SyntaxKind::RECORD_FIELD
-                    | SyntaxKind::CONST
-                    | SyntaxKind::STATIC,
-                ) => true,
-                Some(SyntaxKind::IDENT_PAT) => name
-                    .syntax()
-                    .ancestors()
-                    .any(|ancestor| ancestor.kind() == SyntaxKind::LET_STMT),
-                _ => false,
-            }
-        });
-    for name in defined {
-        if has_version_suffix(name.text()) {
+        .filter_map(|name| Some((def_scope(&name)?, name)))
+        .collect();
+    let known: std::collections::HashSet<(&DefScope, String)> = defined
+        .iter()
+        .map(|(scope, name)| (scope, name.text().to_owned()))
+        .collect();
+    for (scope, name) in &defined {
+        let text = name.text();
+        let Some(stem) = version_stem(text) else {
+            continue;
+        };
+        if known.contains(&(scope, stem.to_owned())) {
             cx.at(
                 start(name.syntax()),
                 "version-suffix-ident",
-                format!("`{}` names a revision of something, which leaves two versions around; replace the old one and name this after what it is", name.text()),
+                format!(
+                    "`{text}` lives next to `{stem}`, so two versions of one thing exist; replace `{stem}` and drop the suffix"
+                ),
             );
         }
     }

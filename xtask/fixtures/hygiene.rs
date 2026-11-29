@@ -129,6 +129,7 @@ fn narrative() {
 }
 
 fn names() {
+    let speed = 1;
     let speed_v2 = 1; //~ version-suffix-ident
     let speed_old = 1; //~ version-suffix-ident
     let speed_fixed = 1; //~ version-suffix-ident
@@ -145,18 +146,76 @@ fn names() {
     call_old(speed_v2);
 }
 
-fn render_v3() {} //~ version-suffix-ident
+fn last() {}
 
-struct Panel_v2 { //~ version-suffix-ident
-    width_old: u16, //~ version-suffix-ident
+fn lone_suffixes() {
+    let api_v2 = 1;
+    let create_backup = 1;
+    let is_fixed = 1;
+    let last_updated = 1;
 }
 
-enum Mode { Fast_v1, Slow } //~ version-suffix-ident
+struct Dates;
 
+impl Dates {
+    fn first(&self) {}
+    fn last_updated(&self) {}
+
+    fn date_updated(&self) {}
+
+    fn create_backup(&self) {}
+
+    fn restore_backup(&self) {}
+}
+
+fn parse() {}
+
+fn parse_old() {} //~ version-suffix-ident
+
+fn parse_v2() {} //~ version-suffix-ident
+
+fn render() {}
+
+mod other {
+    fn render_v3() {}
+}
+
+struct Panel_v2 { //~ version-suffix-ident
+    width: u16,
+    width_old: u16, //~ version-suffix-ident
+    name: u16,
+    name_backup: u16, //~ version-suffix-ident
+}
+
+struct Panel {}
+
+struct Wrapper_old {} //~ version-suffix-ident
+
+struct Wrapper {}
+
+enum Mode { Fast_v1, Fast, Slow } //~ version-suffix-ident
+
+enum Gear { Low, Low_v1 } //~ version-suffix-ident
+
+const LIMIT: u32 = 9;
 const LIMIT_V2: u32 = 9; //~ version-suffix-ident
+const SIZE_OLD: u32 = 9;
+
+struct Cache;
+struct Cache_old; //~ version-suffix-ident
 
 impl Display for Panel {
     fn fmt_old(&self) {}
+
+    fn fmt(&self) {}
+}
+
+impl Cache {
+    fn load(&self) {}
+}
+
+impl Cache {
+    fn load_v2(&self) {} //~ version-suffix-ident
 }
 
 const TWO_HUNDRED: u32 = 200; //~ const-named-after-value
